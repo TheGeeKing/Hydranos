@@ -25,8 +25,8 @@ use crate::peer::transport::PeerTransport;
 
 const VC: [u8; 8] = [0u8; 8];
 const CRYPTO_RC4: u32 = 0x02;
-/// The longest PadC the spec allows.
-const MAX_PAD_C: usize = 512;
+/// The longest padding the spec allows: PadA, PadB, PadC and PadD alike.
+const MAX_PAD: usize = 512;
 /// What always follows HASH('req1') before the initiator waits for us:
 /// HASH('req2') ^ HASH('req3'), VC, crypto_provide, len(PadC), len(IA).
 const AFTER_REQ1: usize = 20 + 8 + 4 + 2 + 2;
@@ -50,7 +50,7 @@ pub struct MseHandshakeResult {
 fn random_pad() -> Vec<u8> {
     use rand::{Rng, RngCore};
     let mut rng = rand::thread_rng();
-    let mut pad = vec![0u8; rng.gen_range(0..=MAX_PAD_C)];
+    let mut pad = vec![0u8; rng.gen_range(0..=MAX_PAD)];
     rng.fill_bytes(&mut pad);
     pad
 }
@@ -241,7 +241,6 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
     // the same inputs, then look for it in the raw stream.
     // `dec` is left untouched until the sync point is found, so its keystream
     // stays aligned with the real ciphertext.
-    const MAX_PAD_B: usize = 512;
     let expected_vc = {
         let mut probe = make_rc4_keys(b"keyB", &s, skey);
         let mut buf = VC;
@@ -250,10 +249,10 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
     };
     // The spec caps PadB at 512; past that the peer is not speaking MSE at us
     // and reading further would hang on a hostile or desynced stream.
-    let past = read_past(stream, &expected_vc, MAX_PAD_B + VC.len(), AFTER_VC)
+    let past = read_past(stream, &expected_vc, MAX_PAD + VC.len(), AFTER_VC)
         .await
         .map_err(|e| format!("step5 VC sync: {}", e))?
-        .ok_or_else(|| format!("VC not found within {} bytes (PadB overrun)", MAX_PAD_B))?;
+        .ok_or_else(|| format!("VC not found within {} bytes (PadB overrun)", MAX_PAD))?;
     let stream = &mut PutBack::new(past, stream);
     // Synced. VC itself consumed eight bytes of keystream — burn them on the
     // real key so the reads below decrypt at the right offset.
@@ -282,6 +281,12 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| format!("step5 len(padD): {}", e))?;
     dec.process(&mut pad_len_buf);
     let pad_d_len = u16::from_be_bytes(pad_len_buf) as usize;
+
+    // The spec bounds PadD at 512 bytes, as it does PadC. A longer one is
+    // refused before it is allocated or read.
+    if pad_d_len > MAX_PAD {
+        return Err(format!("PadD of {pad_d_len} bytes, more than {MAX_PAD}"));
+    }
 
     // Read and discard padD
     if pad_d_len > 0 {
@@ -499,8 +504,8 @@ async fn handshake_incoming_ids<S: AsyncRead + AsyncWrite + Unpin>(
     let pad_c_len = u16::from_be_bytes(pad_c_len_buf) as usize;
     // The spec bounds PadC at 512 bytes. A longer one is refused before it is
     // allocated or read: the length field alone would reserve 64 KiB.
-    if pad_c_len > MAX_PAD_C {
-        return Err(format!("PadC of {pad_c_len} bytes, more than {MAX_PAD_C}"));
+    if pad_c_len > MAX_PAD {
+        return Err(format!("PadC of {pad_c_len} bytes, more than {MAX_PAD}"));
     }
 
     if pad_c_len > 0 {
@@ -858,7 +863,7 @@ mod crypto_tests {
             }
             dial.abort();
             assert!(
-                (96..=96 + MAX_PAD_C).contains(&n),
+                (96..=96 + MAX_PAD).contains(&n),
                 "Ya + PadA is 96..=608 bytes, got {n}"
             );
             lens.insert(n);
@@ -1034,10 +1039,15 @@ mod crypto_method_tests {
 
     const SKEY: [u8; 20] = [0x42; 20];
 
-    /// A peer that answers the initiator by selecting `select`, then sends its
-    /// BitTorrent handshake as the method it picked would: RC4 only for the RC4
-    /// bit. What it was offered is sent back through `offered`.
     async fn answering_with(select: u32) -> Result<Vec<u32>, String> {
+        answering(select, 0).await
+    }
+
+    /// A peer that answers the initiator by selecting `select` and announcing
+    /// `pad_d` bytes of PadD, which it does not send, then sends its BitTorrent
+    /// handshake as the method it picked would: RC4 only for the RC4 bit. What
+    /// it was offered is sent back through `offered`.
+    async fn answering(select: u32, pad_d: u16) -> Result<Vec<u32>, String> {
         let (mut a, mut b) = tokio::io::duplex(8192);
         let (tx, rx) = tokio::sync::oneshot::channel();
         let peer = tokio::spawn(async move {
@@ -1064,7 +1074,7 @@ mod crypto_method_tests {
             let _ = tx.send(offered);
             let mut reply = VC.to_vec();
             reply.extend_from_slice(&select.to_be_bytes());
-            reply.extend_from_slice(&0u16.to_be_bytes());
+            reply.extend_from_slice(&pad_d.to_be_bytes());
             enc.process(&mut reply);
             b.write_all(&reply).await.unwrap();
             let mut hs = build_bt_handshake(&SKEY, &[9; 20]);
@@ -1095,6 +1105,20 @@ mod crypto_method_tests {
     #[tokio::test]
     async fn the_initiator_offers_rc4_alone_and_takes_it() {
         assert_eq!(answering_with(CRYPTO_RC4).await.unwrap(), vec![CRYPTO_RC4]);
+    }
+
+    /// A PadD longer than the spec's 512 bytes is refused on its length,
+    /// without waiting for a byte of it.
+    #[tokio::test]
+    async fn a_padd_longer_than_512_is_refused_on_its_length() {
+        for pad_d in [513, u16::MAX] {
+            let wait = std::time::Duration::from_secs(5);
+            let e = tokio::time::timeout(wait, answering(CRYPTO_RC4, pad_d))
+                .await
+                .expect("waited for the padding")
+                .expect_err("refused");
+            assert!(e.contains("PadD"), "refused for its PadD: {e}");
+        }
     }
 
     /// An initiator that offers only the plaintext method.
