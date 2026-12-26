@@ -301,7 +301,7 @@ pub(crate) async fn handshake_outgoing_keyed<S: AsyncRead + AsyncWrite + Unpin>(
         .map_err(|e| format!("step6 read BT handshake: {}", e))?;
     dec.process(&mut hs_buf);
     // The caller goes on with the stream itself.
-    debug_assert!(stream.is_drained());
+    stream.check_drained()?;
 
     // Parse BT handshake
     if hs_buf[0] != 19 || &hs_buf[1..20] != b"BitTorrent protocol" {
@@ -566,7 +566,7 @@ async fn handshake_incoming_ids<S: AsyncRead + AsyncWrite + Unpin>(
 
     let theirs = their_handshake(stream, ia, Some(&mut dec), &skey).await?;
     // The caller goes on with the stream itself.
-    debug_assert!(stream.is_drained());
+    stream.check_drained()?;
 
     Ok((enc, dec, theirs))
 }

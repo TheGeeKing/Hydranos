@@ -70,6 +70,17 @@ impl<'a, S> PutBack<'a, S> {
     pub(super) fn is_drained(&self) -> bool {
         self.taken == self.front.len()
     }
+
+    /// Refuses to go on with the stream underneath while bytes put back are
+    /// unread: they would be lost, and everything after them decrypted wrong.
+    /// `AFTER_VC` and `AFTER_REQ1` keep this from happening. An error, not a
+    /// `debug_assert!`, so that a release build stops too if they are wrong.
+    pub(super) fn check_drained(&self) -> Result<(), String> {
+        match self.front.len() - self.taken {
+            0 => Ok(()),
+            left => Err(format!("{left} bytes read past the MSE handshake")),
+        }
+    }
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for PutBack<'_, S> {
@@ -248,9 +259,12 @@ mod tests {
         let mut head = [0u8; 2];
         s.read_exact(&mut head).await.unwrap();
         assert!(!s.is_drained());
+        let e = s.check_drained().expect_err("four bytes are unread");
+        assert!(e.starts_with("4 bytes"), "{e}");
         let mut rest = String::new();
         s.read_to_string(&mut rest).await.unwrap();
         assert!(s.is_drained());
+        s.check_drained().expect("nothing is left");
         assert_eq!((&head[..], rest.as_str()), (&b"he"[..], "llo world"));
     }
     #[tokio::test]
