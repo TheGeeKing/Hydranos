@@ -1857,6 +1857,8 @@
   "watch.added_other": "{{n}} added since the start",
   "watch.refused_one": "{{n}} refused",
   "watch.refused_other": "{{n}} refused",
+  "watch.seen_one": "{{n}} there at the last look",
+  "watch.seen_other": "{{n}} there at the last look",
   "watch.last_refusal": "Last refused: {{reason}}",
   "watch.add_title": "Watch a folder",
   "watch.edit_title": "Edit a watched folder",
