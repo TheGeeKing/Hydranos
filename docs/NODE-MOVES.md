@@ -120,7 +120,7 @@ change is needed in the fast move, where the limit is 6 hours in total today
 
 **What B received is never the last copy to go.** When a move fails or is
 cancelled, A says which pieces its disk still has, and B deletes what it
-received only if all of it is among them. If A's copy was removed, lost its
+received only if all of it is among them and the files are not A's own (below). If A's copy was removed, lost its
 files or cannot be read, or A does not answer, B keeps what arrived: stopped,
 and free to be started or removed. The same when nobody sends anything for a
 day; the move goes on from there if A comes back.
@@ -132,11 +132,18 @@ checks the files when A asks later whether it took over: that includes an A that
 restarts just before it removes its copy.
 
 **A folder both nodes use.** On a NAS there is one set of files, not two, and
-neither paths nor byte counts tell. So before A's copy goes, the node that runs
-the move puts an empty file with a random name next to its own files, asks the
-other node whether it sees it next to its own, and removes it. If it does, A
-removes its torrent and keeps the files. They stay as well when nobody can tell:
-the folder is read-only, or the node is too old to be asked.
+neither paths nor byte counts tell. So before any file is deleted, each node puts
+an empty file with a random name next to its own files, and the other looks for
+it next to its own. Both do, because one may use a union of disks (mergerfs,
+Unraid's `/mnt/user`) and the other one of its disks: the union can put its file
+on another disk. With a union on each side both can be missed, so the nodes also
+compare the date and length of up to 16 files of the torrent.
+
+If one of these says the files are the same, they stay, and only the torrent
+goes. That holds for A's copy at the end of a move, and for what B received when
+a move or a fetch is cancelled. They stay as well when nobody can tell: the
+folder is read-only, or the node is too old to be asked. On a cancel without an
+answer, B keeps the torrent too, stopped.
 
 A mounted folder can show a new file late. So the files also stay when B found
 files of the torrent already there or, in a fast move, reports that it
@@ -334,7 +341,8 @@ With two real instances and a tracker that records what it receives:
 - a torrent removed on either side, at any step, takes no other copy with it
 - received files that are gone or damaged never make A delete its own
 - two nodes over the same folder keep the files, direct, fast or fetched, whoever
-  downloaded them
+  downloaded them, and when one of them uses a union of disks
+- a cancel deletes no file that the other node reads
 - a torrent removed on B before A removed its copy leaves A's running
 - a copy stopped by a fetch starts again when the other node is gone
 - a source without its files never makes the other node delete what it received
