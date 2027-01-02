@@ -1106,3 +1106,122 @@ async fn a_move_keeps_its_source_when_what_arrived_reads_wrong() {
     assert!(!t.is_paused.load(SeqCst) && !t.is_moving());
     assert!(a.dir.join("films/a.mkv").exists());
 }
+
+#[tokio::test]
+async fn removing_a_broken_copy_there_does_not_delete_the_source() {
+    let (a, b) = (node("tr-since-rm-a"), node("tr-since-rm-b"));
+    let deaf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let down = deaf.clone();
+    let trouble: Trouble = Arc::new(move |_, path| {
+        if path.ends_with("/commit") {
+            down.store(true, SeqCst);
+            return Some(true);
+        }
+        down.load(SeqCst).then_some(false)
+    });
+    declare(&b, &a, Some(trouble)).await;
+    let hash = seed(&a, "hoard", true, &content()).await;
+    let v = send(&a, &hash, "hoard", "remove", "direct").await;
+    run_all_once(&a).await;
+    std::fs::remove_file(b.dir.join("films/a.mkv")).unwrap();
+    deaf.store(false, SeqCst);
+    run_all_once(&a).await;
+    assert_eq!(job(&a, &v).state, "waiting");
+    remove_one_torrent(&b, &hash, &["hoard".into()], "hoard", false).unwrap();
+    run_all_once(&a).await;
+    assert!(a.dir.join("films/a.mkv").exists());
+}
+
+#[tokio::test]
+async fn removing_a_broken_fetched_copy_does_not_delete_the_source() {
+    let (a, b) = (node("tr-pullrm-a"), node("tr-pullrm-b"));
+    let n = Arc::new(AtomicUsize::new(0));
+    let trouble: Trouble = Arc::new(move |_, p| {
+        (p.ends_with("/release") && n.fetch_add(1, SeqCst) == 0).then_some(false)
+    });
+    declare(&a, &b, Some(trouble)).await;
+    let hash = seed(&a, "hoard", true, &content()).await;
+    let v = fetch(&b, &hash, "remove").await;
+    run_all_once(&b).await;
+    assert_eq!(job(&b, &v).state, "waiting");
+    std::fs::remove_file(b.dir.join("films/a.mkv")).unwrap();
+    run_all_once(&b).await;
+    remove_one_torrent(&b, &hash, &["hoard".into()], "hoard", false).unwrap();
+    run_all_once(&b).await;
+    assert!(a.dir.join("films/a.mkv").exists());
+}
+
+/// The node took it over, then the daemon here stopped before it removed its
+/// copy. What happened there since counts.
+#[tokio::test]
+async fn a_removal_cut_short_asks_the_node_again() {
+    let (a, b) = (node("tr-cut-a"), node("tr-cut-b"));
+    let deaf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let down = deaf.clone();
+    let trouble: Trouble = Arc::new(move |_, _| down.load(SeqCst).then_some(false));
+    declare(&b, &a, Some(trouble)).await;
+    let hash = seed(&a, "hoard", true, &content()).await;
+    let v = send(&a, &hash, "hoard", "remove", "direct").await;
+    run_all_once(&a).await;
+    assert_eq!(job(&a, &v).state, "done");
+
+    // The same, as it is when the daemon stops between the two.
+    let hash = {
+        remove_one_torrent(&b, &hash, &["hoard".into()], "hoard", true).unwrap();
+        seed(&a, "hoard", true, &content()).await
+    };
+    let v = send(&a, &hash, "hoard", "remove", "direct").await;
+    let id = id_of(&a, &v);
+    let record = crate::transfer::freeze(&a, &id, "hoard", &hash, None).await;
+    for i in 0..5 {
+        let t = copy_of(&a, "hoard", &hash);
+        let data = crate::transfer::read_piece(&t, i).await.unwrap();
+        crate::transfer::take_piece(&b, &id, i, data).await.unwrap();
+    }
+    crate::transfer::commit(&b, &id, record.unwrap()).unwrap();
+    let job_id = job(&a, &v).id;
+    assert!(a
+        .store
+        .lock()
+        .unwrap()
+        .advance_waiting_job(&job_id, "cleanup"));
+    remove_one_torrent(&b, &hash, &["hoard".into()], "hoard", true).unwrap();
+    deaf.store(true, SeqCst);
+    run_all_once(&a).await;
+    assert_eq!(job(&a, &v).state, "waiting");
+    deaf.store(false, SeqCst);
+    run_all_once(&a).await;
+    assert_eq!(job(&a, &v).state, "failed");
+    assert!(a.dir.join("films/a.mkv").exists());
+    let t = copy_of(&a, "hoard", &hash);
+    assert!(!t.is_paused.load(SeqCst) && !t.is_moving(), "it runs again");
+}
+
+/// Put in another engine there, it is still there.
+#[tokio::test]
+async fn a_torrent_that_changed_engine_there_has_arrived() {
+    let (a, b) = (node("tr-eng-a"), node("tr-eng-b"));
+    let deaf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let down = deaf.clone();
+    let trouble: Trouble = Arc::new(move |_, path| {
+        if path.ends_with("/commit") {
+            down.store(true, SeqCst);
+            return Some(true);
+        }
+        down.load(SeqCst).then_some(false)
+    });
+    declare(&b, &a, Some(trouble)).await;
+    let hash = seed(&a, "hoard", true, &content()).await;
+    let v = send(&a, &hash, "hoard", "remove", "direct").await;
+    run_all_once(&a).await;
+    let uri = format!("/api/torrents/{hash}/engine?engine=hoard");
+    let (status, said) = call(&b, "POST", &uri, serde_json::json!({"engine": "race"})).await;
+    assert_eq!(status, 200, "{said}");
+    assert!(find_copy(&b, "hoard", &hash).is_none());
+    deaf.store(false, SeqCst);
+    run_all_once(&a).await;
+    assert_eq!(job(&a, &v).state, "done");
+    assert!(find_torrent(&a, &hash).is_none());
+    assert!(!a.dir.join("films/a.mkv").exists());
+    assert!(copy_of(&b, "race", &hash).is_whole());
+}

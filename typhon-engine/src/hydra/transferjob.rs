@@ -9,7 +9,8 @@
 //! - `frozen`: that copy is stopped, and the last pieces go over.
 //! - `committing`: the other side was told to take over, and may have. The copy
 //!   here stays stopped until it says so: never both, never neither.
-//! - `cleanup`: it has. The copy that moved goes.
+//! - `cleanup`: it has. The copy that moved goes, at once; after a restart,
+//!   only if the other side still has it.
 
 use crate::api::AppState;
 use crate::nodes::Wire;
@@ -227,11 +228,12 @@ impl<'a> Run<'a> {
     // -- push ---------------------------------------------------------------
 
     async fn run_push(&self) -> Result<(), Stop> {
-        if self.phase == "cleanup" {
+        if self.phase == "cleanup" && !transfer::holds(self.state, &self.id) {
             return self.clean_up().await;
         }
         let wire = self.wire()?;
-        let told = self.phase == "committing";
+        // Also when it had taken it over: it may have lost it since.
+        let told = matches!(self.phase.as_str(), "committing" | "cleanup");
         if told && self.taken_there(&wire).await? {
             return self.clean_up().await;
         }
@@ -1020,12 +1022,7 @@ pub async fn cancel(state: &AppState, job: &Job, force: bool) -> Result<(), Stri
         };
         let p: Value = serde_json::from_str(&now.params).unwrap_or_default();
         match p["phase"].as_str() {
-            Some("cleanup") => {
-                return Err(
-                    "the other node has the torrent: only the old copy is left to remove".into(),
-                )
-            }
-            Some("committing") if !force => {
+            Some("committing" | "cleanup") if !force => {
                 return Err(
                     "the other node was told to take the torrent over and has not answered: \
                             cancelling now could leave it running on both. If that node is gone \

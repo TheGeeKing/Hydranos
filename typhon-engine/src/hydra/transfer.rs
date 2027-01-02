@@ -37,7 +37,7 @@ const ABANDONED_SECS: i64 = 24 * 3600;
 const REMEMBERED_SECS: i64 = 30 * 24 * 3600;
 
 /// Pieces held in memory at once, over every torrent being received or read:
-/// one can be 128 MiB.
+/// one can be 256 MiB.
 static PIECES_IN_HAND: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
 
 /// One preparation at a time: two of the same torrent would both find it absent.
@@ -276,7 +276,7 @@ impl Refused {
     fn removed() -> Self {
         Refused(
             StatusCode::GONE,
-            "the torrent was removed on the receiving node while it arrived".into(),
+            "the torrent was removed on the receiving node".into(),
         )
     }
     fn gone() -> Self {
@@ -626,16 +626,24 @@ pub fn status(state: &AppState, id: &str) -> Result<Value, Refused> {
     Ok(v)
 }
 
-/// Whether a torrent taken over, and still here, lacks pieces it came with.
+/// Whether no engine here has all the pieces a torrent taken over came with.
 fn lost_since(state: &AppState, id: &str) -> Result<bool, Refused> {
     let row = store(state).transfer(id, "in").map_err(Refused::inside)?;
-    // Removed here since: it did arrive.
-    let Some((row, t)) = row.and_then(|r| held_torrent(state, &r).map(|t| (r, t))) else {
-        return Ok(false);
-    };
+    let Some(row) = row else { return Ok(true) };
     let v: Value = serde_json::from_str(&row.record).unwrap_or_default();
     let arrived = v["kept"]["arrived"].as_u64().unwrap_or_default() as usize;
-    Ok(pieces_of(&still_held(&t), t.meta.num_pieces()).len() < arrived)
+    // It may have changed engine since.
+    Ok(!copies(state, &row.info_hash)
+        .iter()
+        .any(|t| pieces_of(&still_held(t), t.meta.num_pieces()).len() >= arrived))
+}
+
+fn copies(state: &AppState, hash: &str) -> Vec<Arc<TorrentState>> {
+    let engines = state.engines.engines();
+    engines
+        .iter()
+        .filter_map(|e| crate::api::find_copy(state, &e.id, hash))
+        .collect()
 }
 
 fn describe(state: &AppState, id: &str) -> Result<Value, Refused> {
@@ -650,8 +658,6 @@ fn describe(state: &AppState, id: &str) -> Result<Value, Refused> {
         "left_behind": received(&row).left_behind,
         "found_files": received(&row).found_files,
     });
-    // One that is this node's now may have been moved or removed since: it
-    // arrived all the same.
     if row.state == "receiving" {
         let t = held_torrent(state, &row).ok_or_else(Refused::gone)?;
         v["checking"] = json!(t.is_being_checked());
@@ -1216,6 +1222,12 @@ pub async fn thaw(state: &AppState, id: &str) -> Result<(), String> {
     store(state)
         .drop_transfer(id, "out")
         .map_err(|e| e.to_string())
+}
+
+/// Whether a copy here is still held by `freeze` under that id.
+pub fn holds(state: &AppState, id: &str) -> bool {
+    let row = store(state).transfer(id, "out").ok().flatten();
+    row.is_some_and(|r| r.state == "frozen")
 }
 
 /// Remove the copy held by `freeze`, which the other node has taken over. Its

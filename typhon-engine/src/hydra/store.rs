@@ -53,7 +53,7 @@ pub struct Job {
 ///
 /// `in`: received here, `preparing` -> `receiving` -> `adopting` -> `done`, or
 /// `cancelled` (taken out), `left` (given up, what arrived stays, stopped) or
-/// `removed` (by the operator, while it arrived). `out`: a copy of this node
+/// `removed` (by the operator). `out`: a copy of this node
 /// held stopped (`frozen`) while the other one takes over, or `removed` since.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Transfer {
@@ -2536,6 +2536,15 @@ impl Store {
                AND state IN ('preparing', 'receiving', 'left', 'frozen')",
             rusqlite::params![info_hash, session, now_secs()],
         );
+        // One taken over is in any engine since, and is gone with its last copy:
+        // the node it came from must not delete its own on the word it arrived.
+        let gone = self.conn.execute(
+            "UPDATE transfers SET state = 'removed', updated_at = ?2
+             WHERE info_hash = ?1 AND role = 'in' AND state IN ('adopting', 'done')
+               AND NOT EXISTS (SELECT 1 FROM torrents WHERE info_hash = ?1)",
+            rusqlite::params![info_hash, now_secs()],
+        );
+        log_store("transfer", gone);
         // Never a reason to keep a removed torrent, here and below.
         log_store("transfer", marked);
         let forgotten = self.conn.execute(
