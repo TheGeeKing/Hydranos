@@ -533,7 +533,11 @@ impl<'a> Run<'a> {
         }
         let still = self.still_here().await;
         let path = format!("/api/transfers/{}", self.id);
-        let body = json!({"held": transfer::hex(&still)});
+        let shared = match (self.wire(), self.copy_here()) {
+            (Ok(wire), Some(t)) => self.shared_or_unknown(&wire, &t).await,
+            _ => None,
+        };
+        let body = json!({"held": transfer::hex(&still), "shared": shared});
         // Should it never hear of this, the node gives the transfer up in a day.
         let given_up = match self.wire() {
             Ok(wire) => {
@@ -552,7 +556,7 @@ impl<'a> Run<'a> {
     }
 
     async fn back_out_pull(&self, sure: bool) -> Option<bool> {
-        let (mut thawed, mut still) = (!self.moves, Vec::new());
+        let (mut thawed, mut still, mut shared) = (!self.moves, Vec::new(), None);
         if let Ok(wire) = self.wire() {
             let path = self.source("/thaw");
             thawed = thawed
@@ -567,6 +571,9 @@ impl<'a> Run<'a> {
                     .and_then(|v| crate::nodes::unhex(v["held"].as_str()?))
                     .unwrap_or_default();
             }
+            if let Some(t) = self.copy_here() {
+                shared = self.shared_or_unknown(&wire, &t).await;
+            }
         }
         if sure && !thawed {
             return None;
@@ -575,7 +582,8 @@ impl<'a> Run<'a> {
             tracing::warn!(hash = %self.job.info_hash, node = %self.node, "the node cannot be told that the move was cancelled: its copy may still be stopped there");
         }
         let (state, id) = (self.state.clone(), self.id.clone());
-        let r = tokio::task::spawn_blocking(move || transfer::give_up(&state, &id, &still)).await;
+        let r = tokio::task::spawn_blocking(move || transfer::give_up(&state, &id, &still, shared))
+            .await;
         match r {
             Ok(Ok(left)) => Some(left),
             Ok(Err(e)) => {
@@ -588,6 +596,13 @@ impl<'a> Run<'a> {
 
     fn copy_here(&self) -> Option<Arc<TorrentState>> {
         crate::api::find_copy(self.state, &self.here, &self.job.info_hash)
+    }
+
+    /// Whether the node reads the files of `t`; `None` when it does not say, and
+    /// soon: somebody may be waiting for the cancel.
+    async fn shared_or_unknown(&self, wire: &Wire, t: &Arc<TorrentState>) -> Option<bool> {
+        let asked = tokio::time::timeout(Duration::from_secs(60), shared_there(wire, t));
+        asked.await.ok()?.ok()
     }
 
     /// The pieces the copy here still has on its disk.

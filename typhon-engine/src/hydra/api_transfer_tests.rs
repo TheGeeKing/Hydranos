@@ -1295,17 +1295,69 @@ async fn a_source_starts_again_when_the_node_that_fetched_it_is_gone() {
     }
 }
 
+fn two_pieces() -> Trouble {
+    let n = Arc::new(AtomicUsize::new(0));
+    Arc::new(move |_, p| (p.contains("/pieces/") && n.fetch_add(1, SeqCst) >= 2).then_some(false))
+}
+
+/// Nothing was there when the move was asked for; the source wrote it since.
+async fn cancelled(tag: &str, pull: bool, shared: bool) {
+    let (a, b) = (node(&format!("{tag}-a")), node(&format!("{tag}-b")));
+    if shared {
+        put_category(&b, "films", "hoard", a.dir.join("films").to_str().unwrap());
+    }
+    if pull {
+        declare(&a, &b, Some(two_pieces())).await;
+    } else {
+        declare(&b, &a, Some(two_pieces())).await;
+    }
+    let hash = seed(&a, "hoard", true, &content()).await;
+    let (film, away) = (a.dir.join("films/a.mkv"), a.dir.join("away"));
+    std::fs::rename(&film, &away).unwrap();
+    let v = if pull {
+        fetch(&b, &hash, "remove").await
+    } else {
+        send(&a, &hash, "hoard", "remove", "direct").await
+    };
+    std::fs::rename(&away, &film).unwrap();
+    let runner = if pull { &b } else { &a };
+    run_all_once(runner).await;
+    let uri = format!("/api/jobs/{}", job(runner, &v).id);
+    let (status, said) = call(runner, "DELETE", &uri, serde_json::json!({})).await;
+    assert_eq!(status, 200, "{said}");
+    run_all_once(runner).await;
+    assert!(film.exists());
+}
+
+#[tokio::test]
+async fn cancelling_a_move_keeps_shared_files() {
+    cancelled("tr-cancel-push", false, true).await;
+}
+#[tokio::test]
+async fn cancelling_a_fetch_keeps_shared_files() {
+    cancelled("tr-cancel-pull", true, true).await;
+}
+#[tokio::test]
+async fn cancelling_between_two_folders_keeps_the_source() {
+    cancelled("tr-cancel-apart-push", false, false).await;
+    cancelled("tr-cancel-apart-pull", true, false).await;
+}
+
 /// Each node reaches the files through a union of disks of its own, so the
 /// folders are not the same and no mark is seen: the files still are.
 #[tokio::test]
 async fn files_both_nodes_reach_by_other_folders_are_kept() {
-    for mode in ["direct", "fast"] {
-        let tag = |n: &str| format!("tr-union-{mode}-{n}");
+    for (mode, end) in [("direct", "move"), ("fast", "move"), ("direct", "cancel")] {
+        let tag = |n: &str| format!("tr-union-{mode}-{end}-{n}");
         let (a, b) = (node(&tag("a")), node(&tag("b")));
-        declare(&b, &a, None).await;
+        let trouble = (end == "cancel").then(two_pieces);
+        declare(&b, &a, trouble).await;
         let hash = seed(&a, "hoard", mode == "direct", &content()).await;
         let v = send(&a, &hash, "hoard", "remove", mode).await;
         let (film, there) = (a.dir.join("films/a.mkv"), b.dir.join("films/a.mkv"));
+        if end == "cancel" {
+            run_all_once(&a).await;
+        }
         typhon_engine::disk::evict_fds(std::slice::from_ref(&there));
         let _ = std::fs::remove_file(&there);
         std::fs::create_dir_all(there.parent().unwrap()).unwrap();
@@ -1322,6 +1374,16 @@ async fn files_both_nodes_reach_by_other_folders_are_kept() {
             }
             t.total_downloaded.store(t.meta.total_size, SeqCst);
             assert_eq!(handoff_watch_once(&a).await, 1);
+        } else if end == "cancel" {
+            let uri = format!("/api/jobs/{}", job(&a, &v).id);
+            let (status, said) = call(&a, "DELETE", &uri, serde_json::json!({})).await;
+            assert_eq!(status, 200, "{said}");
+            assert!(find_torrent(&b, &hash).is_none());
+            assert!(
+                there.exists(),
+                "the node cannot tell them from the source's"
+            );
+            continue;
         } else {
             run_all_once(&a).await;
             assert_eq!(job(&a, &v).state, "done");
@@ -1350,4 +1412,33 @@ async fn a_node_that_sees_no_mark_leaves_its_own() {
     let done = serde_json::json!({"info_hash": hash, "looked": name});
     assert_eq!(call(&s, "POST", uri, done).await.0, 200);
     no_marks(&s);
+}
+
+/// What was received goes when the move is cancelled, and no more than that.
+/// Asked by somebody who does not say whose files they are, nothing goes.
+#[tokio::test]
+async fn a_cancel_deletes_only_files_known_to_be_the_nodes_own() {
+    for told in [true, false] {
+        let tag = |n: &str| format!("tr-own-{told}-{n}");
+        let (a, b) = (node(&tag("a")), node(&tag("b")));
+        declare(&b, &a, Some(two_pieces())).await;
+        let hash = seed(&a, "hoard", true, &content()).await;
+        let v = send(&a, &hash, "hoard", "remove", "direct").await;
+        run_all_once(&a).await;
+        let there = b.dir.join("films/a.mkv");
+        assert!(there.exists());
+        if told {
+            let uri = format!("/api/jobs/{}", job(&a, &v).id);
+            call(&a, "DELETE", &uri, serde_json::json!({})).await;
+        } else {
+            let held = crate::transfer::hex(&copy_of(&a, "hoard", &hash).held_bitfield());
+            let uri = format!("/api/transfers/{}", id_of(&a, &v));
+            let (_, said) = call(&b, "DELETE", &uri, serde_json::json!({"held": held})).await;
+            assert_eq!(said["status"], "left");
+        }
+        assert_eq!(there.exists(), !told);
+        assert!(a.dir.join("films/a.mkv").exists());
+        no_marks(&a);
+        no_marks(&b);
+    }
 }

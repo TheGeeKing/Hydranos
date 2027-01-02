@@ -1195,11 +1195,12 @@ fn finish(state: &AppState, row: &Transfer) -> Result<(), String> {
     Ok(())
 }
 
-/// Take out a transfer that was not committed, with what it received.
+/// Take out a transfer that was not committed. Files stay, whoever's they are:
+/// for one that received nothing.
 pub fn cancel(state: &AppState, id: &str) -> Result<(), Refused> {
     let _one = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
     match open_row(state, id)? {
-        Some(row) => take_out(state, &row),
+        Some(row) => take_out(state, &row, false),
         None => Ok(()),
     }
 }
@@ -1208,18 +1209,29 @@ pub fn cancel(state: &AppState, id: &str) -> Result<(), Refused> {
 /// the node it comes from still has all of it (`still`, a list of pieces):
 /// what is here may be the last copy. Otherwise it stays, stopped and free.
 /// Whether it does.
-pub fn give_up(state: &AppState, id: &str, still: &[u8]) -> Result<bool, Refused> {
+///
+/// `shared`: whether that node reads these very files. They stay then, without
+/// the torrent. `None`, nobody knows: both stay.
+pub fn give_up(
+    state: &AppState,
+    id: &str,
+    still: &[u8],
+    shared: Option<bool>,
+) -> Result<bool, Refused> {
     let _one = SETTLING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(row) = open_row(state, id)? else {
         let row = store(state).transfer(id, "in").map_err(Refused::inside)?;
         return Ok(row.is_some_and(|r| r.state == "left"));
     };
     let last = held_torrent(state, &row).filter(|t| {
+        let held = t.held_bitfield();
         t.is_moving()
-            && (t.is_being_checked() || lacking(&t.held_bitfield(), still).iter().any(|b| *b != 0))
+            && (t.is_being_checked()
+                || lacking(&held, still).iter().any(|b| *b != 0)
+                || (shared.is_none() && held.iter().any(|b| *b != 0)))
     });
     let Some(t) = last else {
-        return take_out(state, &row).map(|()| false);
+        return take_out(state, &row, shared == Some(false)).map(|()| false);
     };
     store(state)
         .move_transfer(id, &row.state, "left")
@@ -1250,7 +1262,7 @@ fn open_row(state: &AppState, id: &str) -> Result<Option<Transfer>, Refused> {
     }
 }
 
-fn take_out(state: &AppState, row: &Transfer) -> Result<(), Refused> {
+fn take_out(state: &AppState, row: &Transfer, own_files: bool) -> Result<(), Refused> {
     store(state)
         .move_transfer(&row.id, &row.state, "cancelled")
         .map_err(Refused::inside)?;
@@ -1263,7 +1275,7 @@ fn take_out(state: &AppState, row: &Transfer) -> Result<(), Refused> {
         &row.info_hash,
         std::slice::from_ref(&row.engine),
         &row.engine,
-        !kept.found_files,
+        own_files && !kept.found_files,
     );
     // Also when it could not go: nothing else would let go of it.
     if let Some(e) = state.engines.get(&row.engine) {
@@ -1524,7 +1536,7 @@ pub fn tidy(state: &AppState) {
         } else if row.updated_at < now() - ABANDONED_SECS {
             tracing::warn!(hash = %row.info_hash, "a node stopped sending this torrent a day ago: given up");
             // Whether that node still has it, nobody can say.
-            let _ = give_up(state, &row.id, &[]);
+            let _ = give_up(state, &row.id, &[], None);
         }
     }
 }
@@ -1686,9 +1698,10 @@ async fn delete_one(
     // What the other node still has. Without a word of it, nothing.
     let said: Value = serde_json::from_str(&body).unwrap_or_default();
     let still = crate::nodes::unhex(said["held"].as_str().unwrap_or_default()).unwrap_or_default();
+    let shared = said["shared"].as_bool();
     answer(
         blocking(move || {
-            let left = give_up(&state, &id, &still)?;
+            let left = give_up(&state, &id, &still, shared)?;
             Ok(json!({"status": if left { "left" } else { "cancelled" }}))
         })
         .await,
