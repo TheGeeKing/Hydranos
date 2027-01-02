@@ -18,7 +18,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use typhon_engine::torrent::handover::{History, PieceRefused, Setup};
@@ -646,6 +647,107 @@ fn copies(state: &AppState, hash: &str) -> Vec<Arc<TorrentState>> {
         .collect()
 }
 
+// ---------------------------------------------------------------------------
+// Two nodes over the same folder
+// ---------------------------------------------------------------------------
+//
+// Neither paths nor sizes tell whether two nodes read the same files: each
+// mounts the folder where it likes. So one leaves an empty file with a name
+// nobody has used next to its own, and the other looks for it next to its own.
+
+/// The empty files one look takes, gone with this.
+pub struct Mark {
+    pub name: String,
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        for p in &self.paths {
+            if let Err(e) = std::fs::remove_file(p) {
+                tracing::warn!(path = %p.display(), why = %e, "an empty file left here by a move can be deleted");
+            }
+        }
+    }
+}
+
+fn mark_file(name: &str) -> String {
+    format!(".hydranos-{name}")
+}
+
+/// The folders the files of a copy are in, links followed.
+fn folders_of(t: &TorrentState) -> BTreeSet<PathBuf> {
+    let root = t.save_path.read().clone();
+    let real = |i| {
+        let p = t.meta.disk_path(&root, i);
+        match std::fs::canonicalize(&p) {
+            Ok(p) => p.parent().map(Into::into),
+            Err(_) => std::fs::canonicalize(p.parent()?).ok(),
+        }
+    };
+    (0..t.meta.files.len()).filter_map(real).collect()
+}
+
+/// Mark the folders of a copy. `None`: one of them cannot be, so nobody can say
+/// who else uses it.
+pub fn mark(t: &TorrentState) -> Option<Mark> {
+    let mut m = Mark {
+        name: hex(&rand::random::<[u8; 16]>()),
+        paths: Vec::new(),
+    };
+    for folder in folders_of(t) {
+        let p = folder.join(mark_file(&m.name));
+        std::fs::File::create_new(&p).ok()?;
+        m.paths.push(p);
+    }
+    (!m.paths.is_empty()).then_some(m)
+}
+
+/// Whether a copy of the torrent here is in a folder the other node marked.
+/// Yes, too, when that cannot be told.
+pub fn sees_mark(state: &AppState, hash: &str, name: &str) -> bool {
+    let folders: BTreeSet<_> = copies(state, hash)
+        .iter()
+        .flat_map(|t| folders_of(t))
+        .collect();
+    !valid_id(name)
+        || folders.is_empty()
+        || folders.iter().any(|f| {
+            let found = std::fs::symlink_metadata(f.join(mark_file(name)));
+            !found.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+#[derive(Deserialize)]
+struct MarkBody {
+    info_hash: String,
+    mark: String,
+}
+
+/// `POST /api/transfers/shared`: does a copy here see that mark?
+async fn post_shared(
+    State(state): State<AppState>,
+    RawQuery(query): RawQuery,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    let query = query.unwrap_or_default();
+    guard!(state, headers, query);
+    let Ok(b) = serde_json::from_str::<MarkBody>(&body) else {
+        return Refused::bad("info_hash and mark are needed").into_response();
+    };
+    answer(
+        blocking(move || {
+            let hash = b.info_hash.to_lowercase();
+            if copies(&state, &hash).is_empty() {
+                return Err(Refused::gone());
+            }
+            Ok(json!({"shared": sees_mark(&state, &hash, &b.mark)}))
+        })
+        .await,
+    )
+}
+
 fn describe(state: &AppState, id: &str) -> Result<Value, Refused> {
     let row = store(state)
         .transfer(id, "in")
@@ -1253,7 +1355,7 @@ pub async fn let_go(state: &AppState) {
 
 /// Remove the copy held by `freeze`, which the other node has taken over. Its
 /// files stay when something else here reads them, and with `keep_files`: the
-/// other node found files there already, perhaps these (a folder both mount).
+/// other node may read these very ones (a folder both mount).
 pub async fn release(state: &AppState, id: &str, keep_files: bool) -> Result<bool, String> {
     let _one = HOLDING.lock().await;
     let row = store(state)
@@ -1282,7 +1384,7 @@ pub async fn release(state: &AppState, id: &str, keep_files: bool) -> Result<boo
         e.manager.set_moving(&ih, false);
     }
     if keep_files {
-        tracing::info!(hash = %row.info_hash, "moved, its files kept here: the other node had files of it already, which may be the same ones");
+        tracing::info!(hash = %row.info_hash, "moved, its files kept here: the other node uses the same folder, or may");
     }
     store(state)
         .drop_transfer(id, "out")
@@ -1624,7 +1726,13 @@ async fn post_source(
             .map_err(Refused::inside),
         "release" => {
             let keep = crate::api::query_param(&query, "keep_files").as_deref() == Some("1");
-            release(&state, &id, keep)
+            let name = crate::api::query_param(&query, "mark").unwrap_or_default();
+            let (st, h) = (state.clone(), hash.to_lowercase());
+            let seen = keep || {
+                let seen = tokio::task::spawn_blocking(move || sees_mark(&st, &h, &name));
+                seen.await.unwrap_or(true)
+            };
+            release(&state, &id, seen)
                 .await
                 .map(|released| {
                     // Started again here meanwhile (`let_go`, or a `thaw`).
@@ -1650,6 +1758,7 @@ pub fn routes() -> axum::Router<AppState> {
                 .post(post_prepare)
                 .layer(DefaultBodyLimit::max(crate::api::ADD_BODY_LIMIT)),
         )
+        .route("/api/transfers/shared", post(post_shared))
         .route("/api/transfers/:id", get(get_status).delete(delete_one))
         .route("/api/transfers/:id/pieces/:index", put(put_piece))
         // The list of pieces alone is past axum's 2 MB at 8 million of them.

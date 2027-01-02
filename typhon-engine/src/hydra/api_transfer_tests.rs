@@ -1107,6 +1107,27 @@ async fn a_move_keeps_its_source_when_what_arrived_reads_wrong() {
     assert!(a.dir.join("films/a.mkv").exists());
 }
 
+/// The source had nothing on disk yet when the torrent was added there, so the
+/// node downloaded all of it, into the folder both use.
+#[tokio::test]
+async fn a_fast_move_keeps_shared_files_the_other_node_downloaded() {
+    let (a, b) = (node("tr-fshare-dl-a"), node("tr-fshare-dl-b"));
+    put_category(&b, "films", "hoard", a.dir.join("films").to_str().unwrap());
+    declare(&b, &a, None).await;
+    let hash = seed(&a, "hoard", false, &content()).await;
+    send(&a, &hash, "hoard", "remove", "fast").await;
+    // What the swarm would have brought.
+    let t = copy_of(&b, "hoard", &hash);
+    t.total_downloaded.store(t.meta.total_size, SeqCst);
+    for _ in 0..200 {
+        if handoff_watch_once(&a).await > 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(a.dir.join("films/a.mkv").exists());
+}
+
 #[tokio::test]
 async fn removing_a_broken_copy_there_does_not_delete_the_source() {
     let (a, b) = (node("tr-since-rm-a"), node("tr-since-rm-b"));
@@ -1151,6 +1172,16 @@ async fn removing_a_broken_fetched_copy_does_not_delete_the_source() {
     assert!(a.dir.join("films/a.mkv").exists());
 }
 
+/// Nothing of the search for a shared folder stays behind.
+fn no_marks(s: &TestState) {
+    let left: Vec<_> = std::fs::read_dir(s.dir.join("films"))
+        .unwrap()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| n.starts_with(".hydranos-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 /// The node took it over, then the daemon here stopped before it removed its
 /// copy. What happened there since counts.
 #[tokio::test]
@@ -1164,6 +1195,7 @@ async fn a_removal_cut_short_asks_the_node_again() {
     let v = send(&a, &hash, "hoard", "remove", "direct").await;
     run_all_once(&a).await;
     assert_eq!(job(&a, &v).state, "done");
+    no_marks(&b);
 
     // The same, as it is when the daemon stops between the two.
     let hash = {
@@ -1257,5 +1289,6 @@ async fn a_source_starts_again_when_the_node_that_fetched_it_is_gone() {
     for s in [&a, &b] {
         assert!(!copy_of(s, "hoard", &hash).is_paused.load(SeqCst));
         assert!(s.dir.join("films/a.mkv").exists());
+        no_marks(s);
     }
 }

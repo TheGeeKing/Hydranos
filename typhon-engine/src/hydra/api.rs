@@ -1732,9 +1732,20 @@ async fn handoff_watch_node(
                         &job.info_hash,
                         &engine,
                     );
-                    keep_files = match got.await {
-                        Ok(got) => got.is_none_or(|n| n < size),
-                        Err(_) => {
+                    let less = got.await.map(|got| got.is_none_or(|n| n < size));
+                    // Nor is what it did download its own for sure: it may have
+                    // written it into that folder.
+                    let shared = match less {
+                        Ok(false) => {
+                            crate::transferjob::shared_with(state, &node, &source, &job.info_hash)
+                                .await
+                        }
+                        known => known,
+                    };
+                    keep_files = match shared {
+                        Ok(shared) => shared,
+                        Err(why) => {
+                            tracing::warn!(hash = %job.info_hash, node = %node_name, why = %why, "handoff: the node did not say whether it uses the same folder; the local copy is kept, asked again next pass");
                             fail_if_past_deadline(state, &job, &node_name, deadline);
                             continue;
                         }

@@ -27,8 +27,8 @@ use typhon_engine::torrent::meta::{TorrentMeta, TorrentState};
 
 pub const KIND: &str = "transfer";
 
-/// Param of a move to a node that had files of the torrent already: they may be
-/// the very ones of the copy that leaves, so those stay.
+/// Param of a move to a node that reads the very files of the copy that leaves,
+/// or may: those stay.
 pub const KEEP_FILES: &str = "keep_files";
 
 /// How often the waiting jobs are looked at.
@@ -229,13 +229,13 @@ impl<'a> Run<'a> {
 
     async fn run_push(&self) -> Result<(), Stop> {
         if self.phase == "cleanup" && !transfer::holds(self.state, &self.id) {
-            return self.clean_up().await;
+            return self.clean_up(None).await;
         }
         let wire = self.wire()?;
         // Also when it had taken it over: it may have lost it since.
         let told = matches!(self.phase.as_str(), "committing" | "cleanup");
         if told && self.taken_there(&wire).await? {
-            return self.clean_up().await;
+            return self.clean_up(Some(&wire)).await;
         }
         if told {
             if let Some(record) = transfer::last_record(self.state, &self.id) {
@@ -283,7 +283,7 @@ impl<'a> Run<'a> {
         self.push_pieces(&wire, &t, held).await?;
         self.advance("committing")?;
         self.commit_there(&wire, &record).await?;
-        self.clean_up().await
+        self.clean_up(Some(&wire)).await
     }
 
     /// The copy here was removed when the node had been told to take over. With
@@ -305,7 +305,7 @@ impl<'a> Run<'a> {
             }
         }
         self.commit_there(wire, record).await?;
-        self.clean_up().await
+        self.clean_up(None).await
     }
 
     /// Send what the node lacks of what the copy here holds. What it then holds.
@@ -376,14 +376,22 @@ impl<'a> Run<'a> {
         }
     }
 
-    async fn clean_up(&self) -> Result<(), Stop> {
+    /// `wire`: to ask about the files of the copy here, when there is one.
+    async fn clean_up(&self, wire: Option<&Wire>) -> Result<(), Stop> {
         self.advance("cleanup")?;
         // As it is now: the node may have said so in this very run.
         let job = self.store().job(&self.job.id);
         let p: Value = job
             .and_then(|j| serde_json::from_str(&j.params).ok())
             .unwrap_or_default();
-        transfer::release(self.state, &self.id, p[KEEP_FILES] == true)
+        let keep = p[KEEP_FILES] == true
+            || match wire {
+                Some(wire) => shared_there(self.state, wire, &self.here, &self.job.info_hash)
+                    .await
+                    .map_err(Stop::Later)?,
+                None => false,
+            };
+        transfer::release(self.state, &self.id, keep)
             .await
             .map(|_| ())
             .map_err(Stop::Later)
@@ -485,10 +493,17 @@ impl<'a> Run<'a> {
         if !self.moves {
             return Ok(());
         }
-        let mut path = self.source("/release");
-        if keep {
-            path += "&keep_files=1";
-        }
+        // In whichever engine it is by now.
+        let t = crate::api::find_torrent(self.state, &self.job.info_hash).map(|(_, t)| t);
+        let mark = match t.filter(|_| !keep) {
+            Some(t) => marked(t).await,
+            None => None,
+        };
+        let path = self.source("/release")
+            + &match &mark {
+                Some(m) => format!("&mark={}", m.name),
+                None => "&keep_files=1".into(),
+            };
         let (status, v) = wire
             .json(Method::POST, &path, None)
             .await
@@ -594,6 +609,51 @@ impl<'a> Run<'a> {
         }
         None
     }
+}
+
+async fn marked(t: Arc<TorrentState>) -> Option<transfer::Mark> {
+    tokio::task::spawn_blocking(move || transfer::mark(&t))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Whether the node reads the very files of the copy in `engine` here, or may.
+/// `Err`: no answer.
+async fn shared_there(
+    state: &AppState,
+    wire: &Wire,
+    engine: &str,
+    hash: &str,
+) -> Result<bool, String> {
+    let Some(t) = crate::api::find_copy(state, engine, hash) else {
+        return Ok(false);
+    };
+    let Some(mark) = marked(t).await else {
+        return Ok(true);
+    };
+    let body = json!({"info_hash": hash, "mark": mark.name});
+    let (status, v) = wire
+        .json(Method::POST, "/api/transfers/shared", Some(&body))
+        .await?;
+    match status {
+        200 => Ok(v["shared"] != false),
+        _ => Err(why_of(status, &v)),
+    }
+}
+
+/// The same for a fast move. A node too old to say may.
+pub async fn shared_with(
+    state: &AppState,
+    node: &Node,
+    engine: &str,
+    hash: &str,
+) -> Result<bool, String> {
+    if !spoken_by(node).await? {
+        return Ok(true);
+    }
+    let wire = Wire::to(&node.url, &node.api_key)?;
+    shared_there(state, &wire, engine, hash).await
 }
 
 fn record_in(v: &Value) -> Result<Record, Stop> {
