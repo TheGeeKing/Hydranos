@@ -2559,8 +2559,8 @@ impl Store {
     /// once the copy is gone.
     pub fn keep_record(&self, id: &str, record: &str) -> anyhow::Result<()> {
         self.conn.execute(
-            "UPDATE transfers SET record = ?2 WHERE id = ?1 AND role = 'out'",
-            [id, record],
+            "UPDATE transfers SET record = ?2, updated_at = ?3 WHERE id = ?1 AND role = 'out'",
+            rusqlite::params![id, record, now_secs()],
         )?;
         Ok(())
     }

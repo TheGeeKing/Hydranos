@@ -493,10 +493,13 @@ impl<'a> Run<'a> {
             .json(Method::POST, &path, None)
             .await
             .map_err(Stop::Later)?;
-        if status == 200 {
-            Ok(())
-        } else {
-            Err(later(why_of(status, &v)))
+        match status {
+            200 if v["here"] == true => Err(failed(
+                "the torrent was taken over here, but the node started its own copy again in \
+                 the meantime: it is now on both, remove the one you do not want",
+            )),
+            200 => Ok(()),
+            _ => Err(later(why_of(status, &v))),
         }
     }
 
@@ -850,6 +853,10 @@ pub fn spawn(state: AppState) {
             if tidied.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
                 let st = state.clone();
                 let _ = tokio::task::spawn_blocking(move || transfer::tidy(&st)).await;
+                // Not at once: a node that waited for this one comes first.
+                if tidied.is_some() {
+                    transfer::let_go(&state).await;
+                }
                 tidied = Some(std::time::Instant::now());
             }
             for job in waiting(&state) {
@@ -963,6 +970,13 @@ pub(crate) async fn run_one(state: &AppState, job: &Job) {
     // Pulled, the commit is this node's own: what it holds is the verdict.
     let told = told
         && !(run.pull && transfer::status(state, &run.id).is_ok_and(|v| v["state"] == "receiving"));
+    if let Stop::Failed(why) = &stop {
+        // This node's own by now: nothing to undo.
+        if run.pull && transfer::status(state, &run.id).is_ok_and(|v| v["state"] == "done") {
+            end(&run, why);
+            return;
+        }
+    }
     let (why, over) = match stop {
         // Still waiting, so the copy went: the next run says so.
         Stop::Cancelled => return,

@@ -1225,3 +1225,37 @@ async fn a_torrent_that_changed_engine_there_has_arrived() {
     assert!(!a.dir.join("films/a.mkv").exists());
     assert!(copy_of(&b, "race", &hash).is_whole());
 }
+
+/// The node that fetched it is never heard of again: the copy here does not
+/// stay stopped for good. Should that node come back, both are kept.
+#[tokio::test]
+async fn a_source_starts_again_when_the_node_that_fetched_it_is_gone() {
+    let (a, b) = (node("tr-gone-a"), node("tr-gone-b"));
+    let deaf = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let down = deaf.clone();
+    let trouble: Trouble =
+        Arc::new(move |_, p| (p.ends_with("/release") && down.load(SeqCst)).then_some(false));
+    declare(&a, &b, Some(trouble)).await;
+    let hash = seed(&a, "hoard", true, &content()).await;
+    let v = fetch(&b, &hash, "remove").await;
+    run_all_once(&b).await;
+    let t = copy_of(&a, "hoard", &hash);
+    crate::transfer::let_go(&a).await;
+    assert!(
+        t.is_paused.load(SeqCst) && t.is_moving(),
+        "not before a day"
+    );
+    a.store.lock().unwrap().age_transfers(25 * 3600);
+    crate::transfer::let_go(&a).await;
+    assert!(!t.is_paused.load(SeqCst) && !t.is_moving());
+
+    deaf.store(false, SeqCst);
+    run_all_once(&b).await;
+    let j = job(&b, &v);
+    assert_eq!(j.state, "failed");
+    assert!(j.error.contains("on both"), "{}", j.error);
+    for s in [&a, &b] {
+        assert!(!copy_of(s, "hoard", &hash).is_paused.load(SeqCst));
+        assert!(s.dir.join("films/a.mkv").exists());
+    }
+}

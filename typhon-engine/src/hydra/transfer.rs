@@ -1230,6 +1230,27 @@ pub fn holds(state: &AppState, id: &str) -> bool {
     row.is_some_and(|r| r.state == "frozen")
 }
 
+/// Let go of the copies another node froze and has not been heard of for a day
+/// since. It may have taken them over: should it come back, both are kept.
+pub async fn let_go(state: &AppState) {
+    let rows = store(state).transfers_in("out", &["frozen"]);
+    for row in rows.unwrap_or_default() {
+        // One held for a job of this node waits for that job.
+        let p: Value = serde_json::from_str(&row.params).unwrap_or_default();
+        if p["job"].is_string() || row.updated_at >= now() - ABANDONED_SECS {
+            continue;
+        }
+        match thaw(state, &row.id).await {
+            Ok(()) => {
+                tracing::warn!(hash = %row.info_hash, "the node that was taking this torrent has not been heard of for a day: it runs here again")
+            }
+            Err(why) => {
+                tracing::error!(hash = %row.info_hash, why = %why, "a torrent a node was taking could not be started again")
+            }
+        }
+    }
+}
+
 /// Remove the copy held by `freeze`, which the other node has taken over. Its
 /// files stay when something else here reads them, and with `keep_files`: the
 /// other node found files there already, perhaps these (a folder both mount).
@@ -1605,7 +1626,11 @@ async fn post_source(
             let keep = crate::api::query_param(&query, "keep_files").as_deref() == Some("1");
             release(&state, &id, keep)
                 .await
-                .map(|released| json!({"status": "ok", "released": released}))
+                .map(|released| {
+                    // Started again here meanwhile (`let_go`, or a `thaw`).
+                    let here = !released && source(&state, &hash, &query).is_ok();
+                    json!({"status": "ok", "released": released, "here": here})
+                })
                 .map_err(Refused::inside)
         }
         _ => Err(Refused(
