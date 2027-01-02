@@ -289,6 +289,7 @@ On the receiving node, with its API key:
 | `PUT /api/transfers/:id/pieces/:index` | One piece, checked on arrival |
 | `POST /api/transfers/:id/commit` | The final record. Safe to repeat |
 | `POST /api/transfers/:id/history` | The record of a fast move, added to what B did |
+| `POST /api/transfers/shared` | Whether both nodes read the same files |
 | `DELETE /api/transfers/:id` | Cancel before the commit, saying which pieces A still has |
 
 B remembers a transfer for 30 days after its end, so that A can still ask.
@@ -296,11 +297,11 @@ What the torrents brought is kept apart, for as long as they are here.
 
 For a fetch, the asking node does steps 1, 2 and 4 on itself. The source node
 needs routes to read a piece, freeze the copy, thaw it and release it
-(`/api/transfer-source`). If the asking node vanishes for good while the source is
-frozen, the source stays stopped until someone calls `thaw`: starting by itself
-could leave both running.
+(`/api/transfer-source`). If the asking node vanishes while the source is frozen,
+the source starts again after a day, or at once with `thaw`. If the source is
+gone when the asking node comes to release it, the fetch is over.
 
-A piece can be 128 MiB, so the number sent at once is bounded by memory, and the
+A piece can be 256 MiB, so the number sent at once is bounded by memory, and the
 body limit of the route has to allow one.
 
 The record is a format of its own with a version, not `ResumeData` as it is:
