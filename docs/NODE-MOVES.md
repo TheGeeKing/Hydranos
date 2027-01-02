@@ -128,22 +128,36 @@ day; the move goes on from there if A comes back.
 **The disk decides, not the memory.** Before B takes over, it checks that the
 files it received are there with their length, and reads a few pieces back, as
 many as the proof of a fast move. If not, the move fails and A goes on. B also
-checks the files when A asks later whether it took over.
+checks the files when A asks later whether it took over: that includes an A that
+restarts just before it removes its copy.
 
-**A folder both nodes use.** On a NAS there is one set of files, not two. When B
-found files of the torrent already there, A removes its torrent and keeps the
-files. In a fast move, that is when B reports that it downloaded less than the
-size of the torrent. Files that were only an old copy on B stay on A too: to be
-deleted by hand, which is better than deleting the only ones.
+**A folder both nodes use.** On a NAS there is one set of files, not two, and
+neither paths nor byte counts tell. So before A's copy goes, the node that runs
+the move puts an empty file with a random name next to its own files, asks the
+other node whether it sees it next to its own, and removes it. If it does, A
+removes its torrent and keeps the files. They stay as well when nobody can tell:
+the folder is read-only, or the node is too old to be asked.
+
+A mounted folder can show a new file late. So the files also stay when B found
+files of the torrent already there or, in a fast move, reports that it
+downloaded less than the size of the torrent. Files that were only an old copy
+on B then stay on A too: to be deleted by hand, which is better than deleting
+the only ones.
 
 **Torrent removed meanwhile.** Removed on B while it arrives, the move fails and
-A goes on. Removed on A once B was told to commit, B gets the last record A kept
+A goes on. The same when it is removed on B after B took it over and before A
+removed its copy: A's may be the last. A change of engine on B is not a removal.
+Removed on A once B was told to commit, B gets the last record A kept
 and takes over. A torrent added again is a new copy: the old move never
 touches it.
 
 **Cancel.** Possible until the commit, as above. After it, only
 B can say where the torrent is, so a cancel is refused; `?force=1` is for a B that
 will never answer again, and starts A's copy.
+
+**A fetch whose node vanishes.** B runs the job, so A cannot ask. A's copy starts
+again when B has not been heard of for a day. If B comes back and had taken the
+torrent over, both keep it, and B's job ends with an error that says so.
 
 **B away.** A stops only for the last pieces and the commit. When B cannot be
 reached before the commit was sent, A starts again and the copy resumes later.
@@ -319,7 +333,10 @@ With two real instances and a tracker that records what it receives:
 - a damaged piece is refused and sent again
 - a torrent removed on either side, at any step, takes no other copy with it
 - received files that are gone or damaged never make A delete its own
-- two nodes over the same folder keep the files, direct, fast or fetched
+- two nodes over the same folder keep the files, direct, fast or fetched, whoever
+  downloaded them
+- a torrent removed on B before A removed its copy leaves A's running
+- a copy stopped by a fetch starts again when the other node is gone
 - a source without its files never makes the other node delete what it received
 
 ## Not in scope
