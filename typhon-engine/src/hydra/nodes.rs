@@ -637,9 +637,9 @@ pub struct Wire {
 /// What a `Wire` says of a node that is not there.
 pub const UNREACHABLE: &str = "the node cannot be reached";
 
-/// Long enough for a piece of 128 MiB on a slow line, and for the check of an
+/// Long enough for a piece of 256 MiB on a slow line, and for the check of an
 /// add on a busy disk.
-const WIRE_TIMEOUT: Duration = Duration::from_secs(600);
+const WIRE_TIMEOUT: Duration = Duration::from_secs(1200);
 
 impl Wire {
     pub fn to(url: &str, key: &str) -> Result<Self, String> {
