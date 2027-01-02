@@ -1442,3 +1442,57 @@ async fn a_cancel_deletes_only_files_known_to_be_the_nodes_own() {
         no_marks(&b);
     }
 }
+
+/// The source went and the answer that said so was lost, or somebody removed it
+/// by hand: there is nothing left to release.
+#[tokio::test]
+async fn a_fetch_ends_when_its_source_is_gone() {
+    for by_hand in [false, true] {
+        let tag = |n: &str| format!("tr-nosource-{by_hand}-{n}");
+        let (a, b) = (node(&tag("a")), node(&tag("b")));
+        let n = Arc::new(AtomicUsize::new(0));
+        let trouble: Trouble = Arc::new(move |_, p| {
+            (p.ends_with("/release") && n.fetch_add(1, SeqCst) == 0).then_some(!by_hand)
+        });
+        declare(&a, &b, Some(trouble)).await;
+        let hash = seed(&a, "hoard", true, &content()).await;
+        let v = fetch(&b, &hash, "remove").await;
+        run_all_once(&b).await;
+        assert_eq!(job(&b, &v).state, "waiting");
+        assert_eq!(find_torrent(&a, &hash).is_some(), by_hand);
+        if by_hand {
+            remove_one_torrent(&a, &hash, &["hoard".into()], "hoard", true).unwrap();
+        }
+        run_all_once(&b).await;
+        let j = job(&b, &v);
+        assert_eq!((j.state.as_str(), j.error.as_str()), ("done", ""));
+        let t = copy_of(&b, "hoard", &hash);
+        assert!(t.is_whole() && !t.is_paused.load(SeqCst) && !t.is_moving());
+    }
+}
+
+/// The other way round, a node without the torrent has lost it: the copy here
+/// runs again, even when that happens just before it would go.
+#[tokio::test]
+async fn a_torrent_removed_there_at_the_last_moment_stays_here() {
+    let (a, b) = (node("tr-last-a"), node("tr-last-b"));
+    let n = Arc::new(AtomicUsize::new(0));
+    let there = b.state.clone();
+    let hash = seed(&a, "hoard", true, &content()).await;
+    let h = hash.clone();
+    let trouble: Trouble = Arc::new(move |_, p| {
+        if p.ends_with("/shared") && n.fetch_add(1, SeqCst) == 0 {
+            remove_one_torrent(&there, &h, &["hoard".into()], "hoard", true).unwrap();
+        }
+        None
+    });
+    declare(&b, &a, Some(trouble)).await;
+    let v = send(&a, &hash, "hoard", "remove", "direct").await;
+    run_all_once(&a).await;
+    run_all_once(&a).await;
+    assert_eq!(job(&a, &v).state, "failed");
+    assert!(find_torrent(&b, &hash).is_none());
+    let t = copy_of(&a, "hoard", &hash);
+    assert!(!t.is_paused.load(SeqCst) && !t.is_moving());
+    assert!(a.dir.join("films/a.mkv").exists());
+}

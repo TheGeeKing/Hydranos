@@ -388,7 +388,12 @@ impl<'a> Run<'a> {
             || match wire {
                 Some(wire) => {
                     match crate::api::find_copy(self.state, &self.here, &self.job.info_hash) {
-                        Some(t) => shared_there(wire, &t).await.map_err(Stop::Later)?,
+                        // Lost there since it took it over: the next run has
+                        // the copy here start again.
+                        Some(t) => shared_there(wire, &t)
+                            .await
+                            .map_err(Stop::Later)?
+                            .ok_or_else(|| later(LOST_THERE))?,
                         None => false,
                     }
                 }
@@ -500,7 +505,12 @@ impl<'a> Run<'a> {
         let t = crate::api::find_torrent(self.state, &self.job.info_hash).map(|(_, t)| t);
         let keep = keep
             || match t {
-                Some(t) => shared_there(wire, &t).await.map_err(Stop::Later)?,
+                // Gone there, its answer lost or removed by hand: nothing to
+                // delete, and `release` says so.
+                Some(t) => shared_there(wire, &t)
+                    .await
+                    .map_err(Stop::Later)?
+                    .unwrap_or(true),
                 None => true,
             };
         let mut path = self.source("/release");
@@ -602,7 +612,7 @@ impl<'a> Run<'a> {
     /// soon: somebody may be waiting for the cancel.
     async fn shared_or_unknown(&self, wire: &Wire, t: &Arc<TorrentState>) -> Option<bool> {
         let asked = tokio::time::timeout(Duration::from_secs(60), shared_there(wire, t));
-        asked.await.ok()?.ok()
+        asked.await.ok()?.ok()?
     }
 
     /// The pieces the copy here still has on its disk.
@@ -632,15 +642,17 @@ impl<'a> Run<'a> {
     }
 }
 
-/// Whether the node reads the very files of `t`, a copy here, or may. `Err`: no
-/// answer.
-async fn shared_there(wire: &Wire, t: &Arc<TorrentState>) -> Result<bool, String> {
+const LOST_THERE: &str = "the node no longer has the torrent";
+
+/// Whether the node reads the very files of `t`, a copy here, or may. `None`:
+/// it does not have the torrent. `Err`: no answer.
+async fn shared_there(wire: &Wire, t: &Arc<TorrentState>) -> Result<Option<bool>, String> {
     let here = [t.clone()];
     let mine = tokio::task::spawn_blocking(move || {
         (transfer::mark(&here), transfer::some_files(&here[0]))
     });
     let Ok((Some(mark), files)) = mine.await else {
-        return Ok(true);
+        return Ok(Some(true));
     };
     let hash = typhon_engine::torrent::hex_encode(&t.info_hash);
     let ask = transfer::Look {
@@ -651,11 +663,13 @@ async fn shared_there(wire: &Wire, t: &Arc<TorrentState>) -> Result<bool, String
     };
     let path = "/api/transfers/shared";
     let (status, v) = wire.json(Method::POST, path, Some(&json!(ask))).await?;
-    if status != 200 {
-        return Err(why_of(status, &v));
+    match status {
+        200 => {}
+        404 if v["error"].is_string() => return Ok(None),
+        _ => return Err(why_of(status, &v)),
     }
     let Some(theirs) = v["mark"].as_str().filter(|_| v["shared"] == false) else {
-        return Ok(true);
+        return Ok(Some(true));
     };
     let (here, name) = ([t.clone()], theirs.to_string());
     let seen = tokio::task::spawn_blocking(move || transfer::sees_mark(&here, &name)).await;
@@ -666,7 +680,7 @@ async fn shared_there(wire: &Wire, t: &Arc<TorrentState>) -> Result<bool, String
     };
     // Should this be lost, it goes by itself.
     let _ = wire.json(Method::POST, path, Some(&json!(done))).await;
-    Ok(seen.unwrap_or(true))
+    Ok(Some(seen.unwrap_or(true)))
 }
 
 /// The same for a fast move. A node too old to say may.
@@ -681,7 +695,9 @@ pub async fn shared_with(
     }
     let wire = Wire::to(&node.url, &node.api_key)?;
     match crate::api::find_copy(state, engine, hash) {
-        Some(t) => shared_there(&wire, &t).await,
+        Some(t) => shared_there(&wire, &t)
+            .await?
+            .ok_or_else(|| LOST_THERE.into()),
         None => Ok(false),
     }
 }
