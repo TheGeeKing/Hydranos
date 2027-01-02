@@ -1584,8 +1584,8 @@ function _renderStatus(data) {
             });
 
             // Header speeds (Option 2 : Gbps)
-            const _raceUlRateCurrent = data.race.total_upload_rate || 0; window._lastRaceUlRate = _raceUlRateCurrent; window._lastRaceDlRate = data.race.total_download_rate || 0; const hydraUl = _raceUlRateCurrent + (data.hoard?.active_upload_rate || 0);
-            const hydraDl = data.race.total_download_rate + (data.hoard?.active_download_rate || 0);
+            const _raceUlRateCurrent = data.race.total_upload_rate || 0; window._lastRaceUlRate = _raceUlRateCurrent; window._lastRaceDlRate = data.race.total_download_rate || 0;
+            const { ul: hydraUl, dl: hydraDl } = _headerSpeeds(data, _extraUploadRate, _extraDownloadRate);
             document.getElementById("total-upload").textContent = formatSpeed(hydraUl);
             document.getElementById("total-download").textContent = formatSpeed(hydraDl);
         }
@@ -1775,7 +1775,25 @@ async function updateRecords(force) {
 // gets a card of the same shape here, from /api/engines. Until 4.4 they had
 // none, and their torrents were missing from the overview's total.
 let _extraTorrents = 0;
+let _extraUploadRate = 0;
+let _extraDownloadRate = 0;
 let _extraEnginesAt = 0;
+
+function _headerSpeeds(data, fallbackUl, fallbackDl) {
+    const extra = Array.isArray(data.engines)
+        ? data.engines.filter(e => e.id !== "race" && e.id !== "hoard" && e.stats)
+        : null;
+    const extraUl = extra
+        ? extra.reduce((n, e) => n + (e.stats.upload_rate || 0), 0)
+        : (fallbackUl || 0);
+    const extraDl = extra
+        ? extra.reduce((n, e) => n + (e.stats.download_rate || 0), 0)
+        : (fallbackDl || 0);
+    return {
+        ul: (data.race?.total_upload_rate || 0) + (data.hoard?.active_upload_rate || 0) + extraUl,
+        dl: (data.race?.total_download_rate || 0) + (data.hoard?.active_download_rate || 0) + extraDl,
+    };
+}
 function _maybeUpdateExtraEngines() {
     if (Date.now() - _extraEnginesAt < 3000) return;
     _extraEnginesAt = Date.now();
@@ -1795,6 +1813,8 @@ function _renderExtraEngines(list) {
     if (!box) return;
     const extra =(list || []).filter(e => e.id !== "race" && e.id !== "hoard" && e.stats);
     _extraTorrents = extra.reduce((n, e) => n + (e.stats.torrents || 0), 0);
+    _extraUploadRate = extra.reduce((n, e) => n + (e.stats.upload_rate || 0), 0);
+    _extraDownloadRate = extra.reduce((n, e) => n + (e.stats.download_rate || 0), 0);
     const row = (label, value, hi) =>
         `<div class="metric"><span>${esc(label)}</span><span${hi ? ' class="hi"' : ""}>${value}</span></div>`;
     box.innerHTML = extra.map(e => {

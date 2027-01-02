@@ -1,0 +1,1 @@
+- The top-bar upload and download totals now include speeds from extra `[[engine]]` instances instead of summing only `race` and `hoard`.
