@@ -652,8 +652,22 @@ fn copies(state: &AppState, hash: &str) -> Vec<Arc<TorrentState>> {
 // ---------------------------------------------------------------------------
 //
 // Neither paths nor sizes tell whether two nodes read the same files: each
-// mounts the folder where it likes. So one leaves an empty file with a name
+// mounts the folder where it likes. So each leaves an empty file with a name
 // nobody has used next to its own, and the other looks for it next to its own.
+// Both do, as one may see a union of disks where the other sees one of them:
+// the union can put its mark on another disk, the single disk cannot. With a
+// union on each side neither mark may be seen, so the dates of the files
+// themselves are compared too.
+
+/// Files whose date and length are compared.
+const DATED_FILES: usize = 16;
+
+/// How long a mark waits for the other node to look, should it never say it has.
+const MARK_WAITS: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Marks the other node was told of, until it has looked.
+static LEFT_FOR_IT: std::sync::Mutex<BTreeMap<String, Mark>> =
+    std::sync::Mutex::new(BTreeMap::new());
 
 /// The empty files one look takes, gone with this.
 pub struct Mark {
@@ -688,14 +702,18 @@ fn folders_of(t: &TorrentState) -> BTreeSet<PathBuf> {
     (0..t.meta.files.len()).filter_map(real).collect()
 }
 
-/// Mark the folders of a copy. `None`: one of them cannot be, so nobody can say
-/// who else uses it.
-pub fn mark(t: &TorrentState) -> Option<Mark> {
+/// Mark the folders of some copies. `None`: one of them cannot be, so nobody
+/// can say who else uses it.
+pub fn mark(copies: &[Arc<TorrentState>]) -> Option<Mark> {
     let mut m = Mark {
         name: hex(&rand::random::<[u8; 16]>()),
         paths: Vec::new(),
     };
-    for folder in folders_of(t) {
+    for folder in copies
+        .iter()
+        .flat_map(|t| folders_of(t))
+        .collect::<BTreeSet<_>>()
+    {
         let p = folder.join(mark_file(&m.name));
         std::fs::File::create_new(&p).ok()?;
         m.paths.push(p);
@@ -703,13 +721,10 @@ pub fn mark(t: &TorrentState) -> Option<Mark> {
     (!m.paths.is_empty()).then_some(m)
 }
 
-/// Whether a copy of the torrent here is in a folder the other node marked.
-/// Yes, too, when that cannot be told.
-pub fn sees_mark(state: &AppState, hash: &str, name: &str) -> bool {
-    let folders: BTreeSet<_> = copies(state, hash)
-        .iter()
-        .flat_map(|t| folders_of(t))
-        .collect();
+/// Whether one of these copies is in a folder the other node marked. Yes, too,
+/// when that cannot be told.
+pub fn sees_mark(copies: &[Arc<TorrentState>], name: &str) -> bool {
+    let folders: BTreeSet<_> = copies.iter().flat_map(|t| folders_of(t)).collect();
     !valid_id(name)
         || folders.is_empty()
         || folders.iter().any(|f| {
@@ -718,13 +733,53 @@ pub fn sees_mark(state: &AppState, hash: &str, name: &str) -> bool {
         })
 }
 
-#[derive(Deserialize)]
-struct MarkBody {
-    info_hash: String,
-    mark: String,
+/// A file as its disk has it: which of the torrent, its length, and when it was
+/// last written, in microseconds.
+type Dated = (usize, u64, i64);
+
+fn dated(t: &TorrentState, i: usize) -> Option<Dated> {
+    let m = std::fs::metadata(t.meta.disk_path(&t.save_path.read(), i)).ok()?;
+    let at = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH);
+    (m.is_file() && m.len() > 0).then_some((i, m.len(), at.ok()?.as_micros() as i64))
 }
 
-/// `POST /api/transfers/shared`: does a copy here see that mark?
+/// Some of the files of a copy.
+pub fn some_files(t: &TorrentState) -> Vec<Dated> {
+    let all = 0..t.meta.files.len();
+    all.filter_map(|i| dated(t, i)).take(DATED_FILES).collect()
+}
+
+/// Whether one of them is a file of a copy here, by its date and length. A copy
+/// made with its dates passes for it: the files are kept for nothing then.
+fn same_file(copies: &[Arc<TorrentState>], files: &[Dated]) -> bool {
+    // Some file systems keep whole seconds only.
+    let same = |a: i64, b: i64| {
+        a == b || ((a % 1_000_000 == 0 || b % 1_000_000 == 0) && a / 1_000_000 == b / 1_000_000)
+    };
+    files.iter().take(DATED_FILES).any(|&(i, len, at)| {
+        copies
+            .iter()
+            .filter(|t| i < t.meta.files.len())
+            .filter_map(|t| dated(t, i))
+            .any(|(_, l, a)| l == len && same(a, at))
+    })
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Look {
+    pub info_hash: String,
+    /// The mark left by the node that asks.
+    #[serde(default)]
+    pub mark: String,
+    #[serde(default)]
+    pub files: Vec<Dated>,
+    /// The mark left here, looked for: it can go.
+    #[serde(default)]
+    pub looked: String,
+}
+
+/// `POST /api/transfers/shared`: does a copy here read the files of the node
+/// that asks? When it seems not, `mark` is one left here for it to look for.
 async fn post_shared(
     State(state): State<AppState>,
     RawQuery(query): RawQuery,
@@ -733,19 +788,45 @@ async fn post_shared(
 ) -> Response {
     let query = query.unwrap_or_default();
     guard!(state, headers, query);
-    let Ok(b) = serde_json::from_str::<MarkBody>(&body) else {
+    let Ok(look) = serde_json::from_str::<Look>(&body) else {
         return Refused::bad("info_hash and mark are needed").into_response();
     };
-    answer(
-        blocking(move || {
-            let hash = b.info_hash.to_lowercase();
-            if copies(&state, &hash).is_empty() {
-                return Err(Refused::gone());
-            }
-            Ok(json!({"shared": sees_mark(&state, &hash, &b.mark)}))
-        })
-        .await,
-    )
+    let left = blocking(move || {
+        let waiting = || LEFT_FOR_IT.lock().unwrap_or_else(|e| e.into_inner());
+        if !look.looked.is_empty() {
+            drop(waiting().remove(&look.looked));
+            return Ok(None);
+        }
+        let copies = copies(&state, &look.info_hash.to_lowercase());
+        if copies.is_empty() {
+            return Err(Refused::gone());
+        }
+        if sees_mark(&copies, &look.mark) || same_file(&copies, &look.files) {
+            return Ok(None);
+        }
+        Ok(mark(&copies).map(|m| {
+            let name = m.name.clone();
+            waiting().insert(name.clone(), m);
+            name
+        }))
+    })
+    .await;
+    answer(left.map(|left| match left {
+        Some(name) => {
+            let n = name.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(MARK_WAITS).await;
+                drop(
+                    LEFT_FOR_IT
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&n),
+                );
+            });
+            json!({"shared": false, "mark": name})
+        }
+        None => json!({"shared": true}),
+    }))
 }
 
 fn describe(state: &AppState, id: &str) -> Result<Value, Refused> {
@@ -1725,14 +1806,9 @@ async fn post_source(
             .map(|()| json!({"status": "ok"}))
             .map_err(Refused::inside),
         "release" => {
-            let keep = crate::api::query_param(&query, "keep_files").as_deref() == Some("1");
-            let name = crate::api::query_param(&query, "mark").unwrap_or_default();
-            let (st, h) = (state.clone(), hash.to_lowercase());
-            let seen = keep || {
-                let seen = tokio::task::spawn_blocking(move || sees_mark(&st, &h, &name));
-                seen.await.unwrap_or(true)
-            };
-            release(&state, &id, seen)
+            // Kept unless the other node made sure.
+            let own = crate::api::query_param(&query, "delete_files").as_deref() == Some("1");
+            release(&state, &id, !own)
                 .await
                 .map(|released| {
                     // Started again here meanwhile (`let_go`, or a `thaw`).

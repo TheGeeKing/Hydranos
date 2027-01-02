@@ -1014,7 +1014,9 @@ async fn a_fast_move_between_nodes_that_share_a_folder_keeps_the_files() {
         if shared {
             send(&a, &hash, "hoard", "remove", "fast").await;
         } else {
-            // What the swarm would have brought.
+            // What the swarm would have brought, later: the clock of a file
+            // system ticks every few milliseconds.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             assert_eq!(seed(&b, "hoard", false, &content()).await, hash);
             let t = copy_of(&b, "hoard", &hash);
             t.total_downloaded.store(t.meta.total_size, SeqCst);
@@ -1262,7 +1264,7 @@ async fn a_torrent_that_changed_engine_there_has_arrived() {
 /// stay stopped for good. Should that node come back, both are kept.
 #[tokio::test]
 async fn a_source_starts_again_when_the_node_that_fetched_it_is_gone() {
-    let (a, b) = (node("tr-gone-a"), node("tr-gone-b"));
+    let (a, b) = (node("tr-vanish-a"), node("tr-vanish-b"));
     let deaf = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let down = deaf.clone();
     let trouble: Trouble =
@@ -1291,4 +1293,61 @@ async fn a_source_starts_again_when_the_node_that_fetched_it_is_gone() {
         assert!(s.dir.join("films/a.mkv").exists());
         no_marks(s);
     }
+}
+
+/// Each node reaches the files through a union of disks of its own, so the
+/// folders are not the same and no mark is seen: the files still are.
+#[tokio::test]
+async fn files_both_nodes_reach_by_other_folders_are_kept() {
+    for mode in ["direct", "fast"] {
+        let tag = |n: &str| format!("tr-union-{mode}-{n}");
+        let (a, b) = (node(&tag("a")), node(&tag("b")));
+        declare(&b, &a, None).await;
+        let hash = seed(&a, "hoard", mode == "direct", &content()).await;
+        let v = send(&a, &hash, "hoard", "remove", mode).await;
+        let (film, there) = (a.dir.join("films/a.mkv"), b.dir.join("films/a.mkv"));
+        typhon_engine::disk::evict_fds(std::slice::from_ref(&there));
+        let _ = std::fs::remove_file(&there);
+        std::fs::create_dir_all(there.parent().unwrap()).unwrap();
+        std::fs::hard_link(&film, &there).unwrap();
+        if mode == "fast" {
+            let t = copy_of(&b, "hoard", &hash);
+            let e = b.engines.get("hoard").unwrap();
+            e.manager.recheck(&t.info_hash).unwrap();
+            for _ in 0..500 {
+                if t.is_whole() && !t.is_being_checked() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            t.total_downloaded.store(t.meta.total_size, SeqCst);
+            assert_eq!(handoff_watch_once(&a).await, 1);
+        } else {
+            run_all_once(&a).await;
+            assert_eq!(job(&a, &v).state, "done");
+        }
+        assert!(find_torrent(&a, &hash).is_none());
+        assert!(film.exists(), "{mode}");
+    }
+}
+
+/// A mark the other node left on another disk of its union is not seen here.
+/// The one left here is, and goes once looked for.
+#[tokio::test]
+async fn a_node_that_sees_no_mark_leaves_its_own() {
+    let s = node("tr-mark");
+    let hash = seed(&s, "hoard", true, &content()).await;
+    let uri = "/api/transfers/shared";
+    let ask = serde_json::json!({"info_hash": hash, "mark": "0".repeat(32)});
+    let (status, v) = call(&s, "POST", uri, ask).await;
+    assert_eq!((status, v["shared"].as_bool()), (200, Some(false)), "{v}");
+    let name = v["mark"].as_str().unwrap();
+    assert!(s
+        .dir
+        .join("films")
+        .join(format!(".hydranos-{name}"))
+        .exists());
+    let done = serde_json::json!({"info_hash": hash, "looked": name});
+    assert_eq!(call(&s, "POST", uri, done).await.0, 200);
+    no_marks(&s);
 }

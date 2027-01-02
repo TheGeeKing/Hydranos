@@ -386,9 +386,12 @@ impl<'a> Run<'a> {
             .unwrap_or_default();
         let keep = p[KEEP_FILES] == true
             || match wire {
-                Some(wire) => shared_there(self.state, wire, &self.here, &self.job.info_hash)
-                    .await
-                    .map_err(Stop::Later)?,
+                Some(wire) => {
+                    match crate::api::find_copy(self.state, &self.here, &self.job.info_hash) {
+                        Some(t) => shared_there(wire, &t).await.map_err(Stop::Later)?,
+                        None => false,
+                    }
+                }
                 None => false,
             };
         transfer::release(self.state, &self.id, keep)
@@ -495,15 +498,15 @@ impl<'a> Run<'a> {
         }
         // In whichever engine it is by now.
         let t = crate::api::find_torrent(self.state, &self.job.info_hash).map(|(_, t)| t);
-        let mark = match t.filter(|_| !keep) {
-            Some(t) => marked(t).await,
-            None => None,
-        };
-        let path = self.source("/release")
-            + &match &mark {
-                Some(m) => format!("&mark={}", m.name),
-                None => "&keep_files=1".into(),
+        let keep = keep
+            || match t {
+                Some(t) => shared_there(wire, &t).await.map_err(Stop::Later)?,
+                None => true,
             };
+        let mut path = self.source("/release");
+        if !keep {
+            path += "&delete_files=1";
+        }
         let (status, v) = wire
             .json(Method::POST, &path, None)
             .await
@@ -583,10 +586,13 @@ impl<'a> Run<'a> {
         }
     }
 
+    fn copy_here(&self) -> Option<Arc<TorrentState>> {
+        crate::api::find_copy(self.state, &self.here, &self.job.info_hash)
+    }
+
     /// The pieces the copy here still has on its disk.
     async fn still_here(&self) -> Vec<u8> {
-        let t = crate::api::find_copy(self.state, &self.here, &self.job.info_hash);
-        match t.filter(|_| !self.unreadable.load(Relaxed)) {
+        match self.copy_here().filter(|_| !self.unreadable.load(Relaxed)) {
             Some(t) => tokio::task::spawn_blocking(move || transfer::still_held(&t))
                 .await
                 .unwrap_or_default(),
@@ -611,35 +617,41 @@ impl<'a> Run<'a> {
     }
 }
 
-async fn marked(t: Arc<TorrentState>) -> Option<transfer::Mark> {
-    tokio::task::spawn_blocking(move || transfer::mark(&t))
-        .await
-        .ok()
-        .flatten()
-}
-
-/// Whether the node reads the very files of the copy in `engine` here, or may.
-/// `Err`: no answer.
-async fn shared_there(
-    state: &AppState,
-    wire: &Wire,
-    engine: &str,
-    hash: &str,
-) -> Result<bool, String> {
-    let Some(t) = crate::api::find_copy(state, engine, hash) else {
-        return Ok(false);
-    };
-    let Some(mark) = marked(t).await else {
+/// Whether the node reads the very files of `t`, a copy here, or may. `Err`: no
+/// answer.
+async fn shared_there(wire: &Wire, t: &Arc<TorrentState>) -> Result<bool, String> {
+    let here = [t.clone()];
+    let mine = tokio::task::spawn_blocking(move || {
+        (transfer::mark(&here), transfer::some_files(&here[0]))
+    });
+    let Ok((Some(mark), files)) = mine.await else {
         return Ok(true);
     };
-    let body = json!({"info_hash": hash, "mark": mark.name});
-    let (status, v) = wire
-        .json(Method::POST, "/api/transfers/shared", Some(&body))
-        .await?;
-    match status {
-        200 => Ok(v["shared"] != false),
-        _ => Err(why_of(status, &v)),
+    let hash = typhon_engine::torrent::hex_encode(&t.info_hash);
+    let ask = transfer::Look {
+        info_hash: hash.clone(),
+        mark: mark.name.clone(),
+        files,
+        ..Default::default()
+    };
+    let path = "/api/transfers/shared";
+    let (status, v) = wire.json(Method::POST, path, Some(&json!(ask))).await?;
+    if status != 200 {
+        return Err(why_of(status, &v));
     }
+    let Some(theirs) = v["mark"].as_str().filter(|_| v["shared"] == false) else {
+        return Ok(true);
+    };
+    let (here, name) = ([t.clone()], theirs.to_string());
+    let seen = tokio::task::spawn_blocking(move || transfer::sees_mark(&here, &name)).await;
+    let done = transfer::Look {
+        info_hash: hash,
+        looked: theirs.to_string(),
+        ..Default::default()
+    };
+    // Should this be lost, it goes by itself.
+    let _ = wire.json(Method::POST, path, Some(&json!(done))).await;
+    Ok(seen.unwrap_or(true))
 }
 
 /// The same for a fast move. A node too old to say may.
@@ -653,7 +665,10 @@ pub async fn shared_with(
         return Ok(true);
     }
     let wire = Wire::to(&node.url, &node.api_key)?;
-    shared_there(state, &wire, engine, hash).await
+    match crate::api::find_copy(state, engine, hash) {
+        Some(t) => shared_there(&wire, &t).await,
+        None => Ok(false),
+    }
 }
 
 fn record_in(v: &Value) -> Result<Record, Stop> {
