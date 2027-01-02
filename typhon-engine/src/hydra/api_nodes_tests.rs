@@ -411,7 +411,9 @@ async fn a_real_node_proves_the_data_it_holds_and_only_that() {
 /// fewer when pieces are large, all of them for a small torrent.
 #[test]
 fn proof_pieces_include_the_last_and_respect_the_bounds() {
-    use crate::nodes::{pick_proof_pieces, PROOF_MAX_BYTES, PROOF_SAMPLE};
+    use crate::nodes::{
+        pick_proof_pieces, proof_max_bytes, PROOF_MAX_BYTES, PROOF_MIN_PIECES, PROOF_SAMPLE,
+    };
     let mut rng = rand::thread_rng();
     for _ in 0..200 {
         let p = pick_proof_pieces(1000, 16 << 20, &mut rng);
@@ -425,6 +427,23 @@ fn proof_pieces_include_the_last_and_respect_the_bounds() {
     let big = pick_proof_pieces(1000, 128 << 20, &mut rng);
     assert_eq!(big.len() as u64, PROOF_MAX_BYTES / (128 << 20));
     assert_eq!(*big.last().unwrap(), 999);
+    // Above 128 MiB, a proof still picks one random piece plus the last so a
+    // handoff check does not rely on the last piece alone.
+    let mut random_picks = std::collections::HashSet::new();
+    for _ in 0..200 {
+        let huge = pick_proof_pieces(1000, 256 << 20, &mut rng);
+        assert_eq!(huge.len(), PROOF_MIN_PIECES);
+        assert_eq!(*huge.last().unwrap(), 999);
+        assert!(huge[0] < 999);
+        random_picks.insert(huge[0]);
+    }
+    assert!(
+        random_picks.len() > 1,
+        "256 MiB proof should pick a random piece in addition to the last"
+    );
+    assert_eq!(pick_proof_pieces(1, 256 << 20, &mut rng), vec![0]);
+    assert_eq!(proof_max_bytes(128 << 20), PROOF_MAX_BYTES);
+    assert_eq!(proof_max_bytes(256 << 20), 512 << 20);
 }
 
 /// With no engine named, every engine of the node is asked: the far side's

@@ -1,0 +1,1 @@
+- Raised `MAX_PIECE_LENGTH` from 128 MiB to 256 MiB so multi-hundred-GiB archival torrents parse, verify, download, and seed without being rejected as out of range, keeping at least one random piece plus the last in handoff proofs (`PROOF_MIN_PIECES = 2`), capping per-check recheck memory to `512 MiB` in flight, and scaling webseed range/walk timeouts for large pieces.

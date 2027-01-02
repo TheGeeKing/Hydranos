@@ -864,7 +864,8 @@ pub fn prove_pieces(
     // order. One at a time left the disk idle between a read and the next:
     // the proof of a shared file ran at a fraction of the recheck after it.
     let disk = typhon_engine::torrent::disk_key(src_root);
-    let width = typhon_engine::torrent::recheck_width_for(&disk).clamp(1, pieces.len().max(1));
+    let width = typhon_engine::torrent::recheck_width_for_piece(&disk, meta.piece_length as u64)
+        .clamp(1, pieces.len().max(1));
     let next = std::sync::atomic::AtomicUsize::new(0);
     let good: std::sync::Mutex<HashSet<u32>> = std::sync::Mutex::new(HashSet::new());
     std::thread::scope(|s| {

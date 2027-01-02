@@ -1224,12 +1224,23 @@ async fn remote_progress_unbounded(
 
 /// Pieces a controller asks for in one proof (all of them when fewer).
 pub const PROOF_SAMPLE: usize = 8;
+/// Fewest pieces a proof asks for when the torrent has at least that many:
+/// always the last piece plus at least one random piece, even above 128 MiB.
+pub const PROOF_MIN_PIECES: usize = 2;
 /// Most pieces one proof request may name.
 pub const PROOF_MAX_PIECES: usize = 16;
 /// Most bytes one proof makes either side read. Pieces are read one at a time,
 /// so memory holds one piece; this bounds the disk time. Eight 16 MiB pieces
-/// fit; a torrent with larger pieces is proven with fewer of them.
+/// fit; a torrent with larger pieces is proven with fewer of them, down to
+/// `PROOF_MIN_PIECES` (so `proof_max_bytes` allows two 256 MiB pieces).
 pub const PROOF_MAX_BYTES: u64 = 256 << 20;
+
+/// Most bytes one proof of a torrent with `piece_len`-byte pieces may read:
+/// `PROOF_MAX_BYTES`, or enough for `PROOF_MIN_PIECES` pieces when a single
+/// piece is larger than `PROOF_MAX_BYTES / PROOF_MIN_PIECES`.
+pub fn proof_max_bytes(piece_len: u64) -> u64 {
+    PROOF_MAX_BYTES.max(piece_len.saturating_mul(PROOF_MIN_PIECES as u64))
+}
 /// Nonce bounds, in bytes.
 pub const PROOF_NONCE_MIN: usize = 16;
 pub const PROOF_NONCE_MAX: usize = 64;
@@ -1258,12 +1269,14 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
 
 /// Which pieces to ask for: up to `PROOF_SAMPLE`, at random, always the last
 /// one (often shorter, and the one a truncated file loses first), fewer when
-/// large pieces would exceed `PROOF_MAX_BYTES`. Sorted, distinct.
+/// large pieces would exceed `PROOF_MAX_BYTES`, but at least `PROOF_MIN_PIECES`
+/// (one random piece plus the last) when the torrent has more than one piece.
+/// Sorted, distinct.
 pub fn pick_proof_pieces(num_pieces: u32, piece_len: u64, rng: &mut impl rand::Rng) -> Vec<u32> {
     if num_pieces == 0 {
         return Vec::new();
     }
-    let by_bytes = (PROOF_MAX_BYTES / piece_len.max(1)).max(1) as usize;
+    let by_bytes = (PROOF_MAX_BYTES / piece_len.max(1)).max(PROOF_MIN_PIECES as u64) as usize;
     let k = PROOF_SAMPLE.min(by_bytes).min(num_pieces as usize);
     let last = num_pieces - 1;
     let mut picked = vec![last];

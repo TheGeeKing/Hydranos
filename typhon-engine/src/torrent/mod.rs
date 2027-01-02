@@ -4678,6 +4678,12 @@ fn rotational_in(sys: &std::path::Path, major: u64, minor: u64) -> (DiskKind, Op
     (DiskKind::Hdd, name)
 }
 
+/// Most bytes one recheck or path-claim proof holds in flight at once.
+/// Leaves pieces up to 64 MiB at the full SSD width of 8 (512 MiB per check),
+/// while capping 128 MiB pieces to 4 and 256 MiB pieces to 2 (so four
+/// concurrent SSD checks stay within 2 GiB instead of 8 GiB).
+pub const RECHECK_MAX_BYTES: u64 = 512 << 20;
+
 /// Pieces one check or proof reading the disk under `key` has in flight.
 pub fn recheck_width_for(key: &str) -> usize {
     let map = disk_map().lock().unwrap_or_else(|e| e.into_inner());
@@ -4688,6 +4694,17 @@ pub fn recheck_width_for(key: &str) -> usize {
             disk_entry(key).1.pieces()
         }
     }
+}
+
+/// Pieces one check or proof reading `piece_len`-byte pieces on `key` has in
+/// flight, bounded by `RECHECK_MAX_BYTES` and always at least 1.
+pub fn recheck_width_for_piece(key: &str, piece_len: u64) -> usize {
+    cap_recheck_width(recheck_width_for(key), piece_len)
+}
+
+fn cap_recheck_width(width: usize, piece_len: u64) -> usize {
+    let by_bytes = (RECHECK_MAX_BYTES / piece_len.max(1)).max(1) as usize;
+    width.min(by_bytes).max(1)
 }
 
 /// A turn on the disk under `key` (see `disk_key`), taken without waiting.
@@ -5106,7 +5123,7 @@ impl TorrentManager {
             let _disk = disk_sem(&key).acquire_owned().await;
             let _permit = recheck_sem().acquire().await;
             drop(waiting);
-            let width = recheck_width_for(&key);
+            let width = recheck_width_for_piece(&key, t.meta.piece_length as u64);
             // Stopped while it waited: nothing read, nothing to undo, and
             // the flags are the stop's (and maybe a newer check's) now.
             if t.check_gen.load(Ordering::SeqCst) != gen {
@@ -7096,6 +7113,18 @@ mod lifecycle_tests {
         assert_eq!((DiskKind::Ssd.per_disk(), DiskKind::Ssd.pieces()), (4, 8));
         assert_eq!(disk_kind("root:c:").0, DiskKind::Hdd);
         assert_eq!(recheck_width_for("test:not-a-device"), HDD_PIECES);
+    }
+
+    /// Large pieces are capped by `RECHECK_MAX_BYTES` so four concurrent SSD
+    /// checks of 256 MiB pieces do not hold 8 GiB in flight at once.
+    #[test]
+    fn recheck_width_is_capped_in_bytes_for_large_pieces() {
+        assert_eq!(cap_recheck_width(SSD_PIECES, 16 << 20), SSD_PIECES);
+        assert_eq!(cap_recheck_width(SSD_PIECES, 64 << 20), SSD_PIECES);
+        assert_eq!(cap_recheck_width(SSD_PIECES, 128 << 20), 4);
+        assert_eq!(cap_recheck_width(SSD_PIECES, 256 << 20), 2);
+        assert_eq!(cap_recheck_width(HDD_PIECES, 256 << 20), 2);
+        assert_eq!(cap_recheck_width(SSD_PIECES, RECHECK_MAX_BYTES * 2), 1);
     }
 
     /// A per-disk limit set to 0 in the config is auto (the variable is

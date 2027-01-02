@@ -218,6 +218,21 @@ fn shown_url(url: &str) -> String {
     }
 }
 
+/// Minimum per-request timeout for webseed range GETs. Large ranges (such as
+/// a single-file 256 MiB piece) scale above this floor at `RANGE_MIN_BYTES_PER_SEC`
+/// so slower mirrors do not time out mid-piece.
+const RANGE_TIMEOUT_MIN: Duration = Duration::from_secs(120);
+const RANGE_MIN_BYTES_PER_SEC: u64 = 512 * 1024;
+/// Per-read stall timeout: a mirror that accepts a connection (or starts a
+/// body) and then goes silent is dropped here instead of holding a large
+/// piece's memory and worker until `range_timeout` expires.
+const READ_TIMEOUT: Duration = Duration::from_secs(45);
+
+fn range_timeout(bytes: u64) -> Duration {
+    let by_size = bytes.div_ceil(RANGE_MIN_BYTES_PER_SEC);
+    RANGE_TIMEOUT_MIN.max(Duration::from_secs(by_size))
+}
+
 /// GET one byte range. `to` is inclusive, as in the HTTP header.
 ///
 /// A server that ignores `Range` answers 200 with the whole file. Accepting
@@ -236,6 +251,7 @@ async fn fetch_range(
     let shown = shown_url(url);
     let resp = client
         .get(url)
+        .timeout(range_timeout(want as u64))
         .header("Range", format!("bytes={}-{}", from, to))
         .send()
         .await
@@ -704,6 +720,13 @@ async fn fetch_span(
 /// mirrors that accept and stall must not hold them for a request timeout each.
 const MIRROR_WALK_DEADLINE: Duration = Duration::from_secs(180);
 
+/// Walk deadline for a span of `span_bytes`: `MIRROR_WALK_DEADLINE` for normal
+/// spans, growing above `range_timeout(span_bytes)` when a single large piece
+/// needs more time than the base 180 s window.
+fn walk_deadline(span_bytes: u64) -> Duration {
+    MIRROR_WALK_DEADLINE.max(range_timeout(span_bytes) + Duration::from_secs(60))
+}
+
 /// Under a download cap, a torrent whose next slot is further away than this
 /// leaves its worker to another one.
 const CAP_PATIENCE: Duration = Duration::from_secs(30);
@@ -1047,7 +1070,7 @@ async fn drive_runs(
                     last,
                     ws.allow_internal.load(Ordering::Relaxed),
                     ws.names_refused.load(Ordering::Relaxed),
-                    MIRROR_WALK_DEADLINE,
+                    walk_deadline(span),
                     || wants_webseed_in(t, ws),
                 )
                 .await;
@@ -1372,12 +1395,21 @@ fn build_client_hosts(
     cfg: &EngineConfig,
     hosts: &[(&str, std::net::IpAddr)],
 ) -> Result<reqwest::Client, String> {
+    build_client_with(cfg, hosts, READ_TIMEOUT)
+}
+
+fn build_client_with(
+    cfg: &EngineConfig,
+    hosts: &[(&str, std::net::IpAddr)],
+    read_timeout: Duration,
+) -> Result<reqwest::Client, String> {
     let mut b = reqwest::Client::builder()
         .user_agent(cfg.user_agent.clone())
         // A redirect to another host would otherwise be told the whole URL it
         // came from, key and all.
         .referer(false)
-        .timeout(Duration::from_secs(120))
+        .timeout(RANGE_TIMEOUT_MIN)
+        .read_timeout(read_timeout)
         .connect_timeout(Duration::from_secs(20))
         .pool_idle_timeout(Duration::from_secs(90))
         .redirect(if cfg.webseed_allow_internal {
@@ -2102,6 +2134,47 @@ mod tests {
         assert!(!end.stopped, "a stall is a failure, not a stop");
     }
 
+    /// A mirror that accepts the connection and goes silent is cut off by
+    /// `read_timeout` (not held for the full `range_timeout`), leaving the
+    /// walk deadline intact so the next mirror can still serve the span.
+    #[tokio::test]
+    async fn a_silent_mirror_is_dropped_at_read_timeout_and_next_mirror_serves() {
+        let silent = axum::Router::new().fallback(|| async {
+            std::future::pending::<()>().await;
+            axum::http::StatusCode::OK
+        });
+        let s_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let s_addr = s_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(s_listener, silent).await;
+        });
+
+        let healthy = axum::Router::new()
+            .fallback(|| async { (axum::http::StatusCode::PARTIAL_CONTENT, b"abcd".to_vec()) });
+        let h_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let h_addr = h_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(h_listener, healthy).await;
+        });
+
+        let mut m = meta(false, "w", vec![("a.bin", 4)]);
+        m.url_list = vec![
+            format!("http://{s_addr}/a.bin"),
+            format!("http://{h_addr}/a.bin"),
+        ];
+        let cfg = toml::from_str::<EngineConfig>("").expect("default config");
+        let c = build_client_with(&cfg, &[], Duration::from_millis(200)).expect("client");
+        // Walk deadline and per-request total timeout are far longer than
+        // read_timeout: only read_timeout lets mirror 1 fail quickly so
+        // mirror 2 succeeds well within 5 s.
+        let walk = fetch_from_mirrors(&c, &m, 0, 0, true, false, Duration::from_secs(30), || true);
+        let data = tokio::time::timeout(Duration::from_secs(5), walk)
+            .await
+            .expect("silent mirror timed out at read_timeout, not range_timeout")
+            .unwrap_or_else(|e| panic!("second mirror should have served the span: {}", e.err));
+        assert_eq!(data, b"abcd");
+    }
+
     /// A torrent that stops wanting a webseed is not asked of the next mirror.
     #[tokio::test]
     async fn a_walk_stops_when_the_torrent_no_longer_wants_it() {
@@ -2804,5 +2877,17 @@ mod url_masking_tests {
             assert!(!e.contains(secret), "{e}");
         }
         assert!(e.contains("127.0.0.1:1"), "{e}");
+    }
+
+    #[test]
+    fn range_timeout_and_walk_deadline_scale_with_large_pieces() {
+        assert_eq!(range_timeout(8 << 20), RANGE_TIMEOUT_MIN);
+        assert_eq!(range_timeout(60 << 20), RANGE_TIMEOUT_MIN);
+        assert_eq!(range_timeout(128 << 20), Duration::from_secs(256));
+        assert_eq!(range_timeout(256 << 20), Duration::from_secs(512));
+
+        assert_eq!(walk_deadline(8 << 20), MIRROR_WALK_DEADLINE);
+        assert_eq!(walk_deadline(60 << 20), MIRROR_WALK_DEADLINE);
+        assert!(walk_deadline(256 << 20) > range_timeout(256 << 20));
     }
 }

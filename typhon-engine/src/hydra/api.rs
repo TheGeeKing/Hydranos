@@ -1822,7 +1822,7 @@ async fn post_torrent_proof(
         return bad("a piece index is past the end of the torrent");
     }
     let bytes: u64 = pieces.iter().map(|&i| t.meta.piece_size(i) as u64).sum();
-    if bytes > crate::nodes::PROOF_MAX_BYTES {
+    if bytes > crate::nodes::proof_max_bytes(t.meta.piece_length as u64) {
         return bad("too many bytes asked for in one proof");
     }
     let mut rows = Vec::with_capacity(pieces.len());
